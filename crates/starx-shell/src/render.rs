@@ -60,6 +60,8 @@ pub const LAUNCHERS: &[Launcher] = &[
 /// An open window, as the shell sees it.
 pub struct WinEntry {
     pub title: String,
+    /// Opaque handle identifier, used to name this window to the compositor.
+    pub id: String,
     pub focused: bool,
 }
 

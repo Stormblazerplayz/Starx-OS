@@ -14,6 +14,7 @@
 
 use std::collections::HashMap;
 use std::os::unix::io::OwnedFd;
+use std::os::unix::net::UnixDatagram;
 use std::sync::Arc;
 
 use smithay::backend::input::{
@@ -95,6 +96,18 @@ const TERMINAL: &str = "foot";
 /// Starx own shell bar, built into the same target directory.
 const BAR: &str = "starx-shell";
 
+/// Control socket the shell uses to act on windows.
+///
+/// ext-foreign-toplevel-list can name a window but deliberately cannot raise
+/// one, and Smithay does not implement the wlr management protocol that can.
+/// Both halves of Starx are ours, so a private datagram socket carries the few
+/// verbs the shell needs. It is replaced the moment a standard protocol is
+/// available.
+fn ctl_path(socket: &str) -> std::path::PathBuf {
+    let dir = std::env::var("XDG_RUNTIME_DIR").unwrap_or_else(|_| "/tmp".into());
+    std::path::Path::new(&dir).join(format!("{socket}-ctl"))
+}
+
 /// linux/input-event-codes.h
 const BTN_RIGHT: u32 = 0x111;
 
@@ -146,6 +159,7 @@ struct Starx {
     seat: Seat<Self>,
 
     socket: String,
+    ctl: Option<UnixDatagram>,
     space: Space<Window>,
     output: Output,
     pointer_loc: Point<f64, Logical>,
@@ -207,6 +221,59 @@ impl Starx {
                     .unwrap_or(false)
             })
             .cloned()
+    }
+
+    /// Find the window whose published handle carries `id`.
+    fn window_by_id(&self, id: &str) -> Option<Window> {
+        self.space
+            .elements()
+            .find(|w| {
+                w.user_data()
+                    .get::<Published>()
+                    .map(|p| p.handle.identifier() == id)
+                    .unwrap_or(false)
+            })
+            .cloned()
+    }
+
+    /// Drain any pending shell commands. Called once per frame.
+    fn drain_control(&mut self) {
+        // Read everything pending first: acting on a command needs &mut self,
+        // which cannot coexist with the borrow on self.ctl.
+        let mut msgs: Vec<String> = Vec::new();
+        if let Some(ctl) = self.ctl.as_ref() {
+            let mut buf = [0u8; 256];
+            // WouldBlock is the normal empty case, not a failure.
+            while let Ok(n) = ctl.recv(&mut buf) {
+                if n == 0 {
+                    break;
+                }
+                msgs.push(String::from_utf8_lossy(&buf[..n]).trim().to_string());
+            }
+        }
+
+        for msg in msgs {
+            let Some((verb, id)) = msg.split_once(' ') else { continue };
+
+            let Some(window) = self.window_by_id(id) else { continue };
+            match verb {
+                "focus" => {
+                    self.space.raise_element(&window, true);
+                    if let (Some(kb), Some(surface)) =
+                        (self.seat.get_keyboard(), window.wl_surface())
+                    {
+                        let sf = surface.into_owned();
+                        kb.set_focus(self, Some(sf), SERIAL_COUNTER.next_serial());
+                    }
+                }
+                "close" => {
+                    if let Some(t) = window.toplevel() {
+                        t.send_close();
+                    }
+                }
+                _ => {}
+            }
+        }
     }
 
     fn spawn_terminal(&mut self) {
@@ -528,6 +595,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         foreign_toplevel_list: ForeignToplevelListState::new::<Starx>(&dh),
         seat,
         socket: socket.clone(),
+        ctl: {
+            let path = ctl_path(&socket);
+            let _ = std::fs::remove_file(&path);
+            match UnixDatagram::bind(&path) {
+                Ok(d) => {
+                    // Non-blocking: the render loop polls it, and must never
+                    // stall waiting for a shell that may not be running.
+                    let _ = d.set_nonblocking(true);
+                    Some(d)
+                }
+                Err(e) => {
+                    eprintln!("[starx] control socket unavailable: {e}");
+                    None
+                }
+            }
+        },
         space: Space::default(),
         output: output.clone(),
         pointer_loc: (0.0, 0.0).into(),
@@ -763,6 +846,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
 
+        state.drain_control();
         state.space.refresh();
         layer_map_for_output(&output).cleanup();
 

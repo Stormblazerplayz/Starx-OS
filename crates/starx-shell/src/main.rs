@@ -8,6 +8,7 @@
 //! the shell installs with cargo alone, needs no system graphics or text stack,
 //! and restyling it does not mean recompiling the compositor.
 
+use std::os::unix::net::UnixDatagram;
 use std::process::Command;
 use std::time::Instant;
 
@@ -49,6 +50,19 @@ use text::Text;
 /// Distance from the screen edge — the bar floats rather than sitting flush.
 const MARGIN: i32 = 14;
 
+/// Connect to the compositor's control socket, if it is there.
+///
+/// The Wayland socket name doubles as the key, so a shell always talks to the
+/// compositor that started it even with several Starx instances running.
+fn connect_ctl() -> Option<UnixDatagram> {
+    let display = std::env::var("WAYLAND_DISPLAY").ok()?;
+    let dir = std::env::var("XDG_RUNTIME_DIR").unwrap_or_else(|_| "/tmp".into());
+    let path = std::path::Path::new(&dir).join(format!("{display}-ctl"));
+    let sock = UnixDatagram::unbound().ok()?;
+    sock.connect(&path).ok()?;
+    Some(sock)
+}
+
 struct Shell {
     registry_state: RegistryState,
     seat_state: SeatState,
@@ -56,6 +70,7 @@ struct Shell {
     shm: Shm,
     pool: SlotPool,
     toplevels: ForeignToplevelList,
+    ctl: Option<UnixDatagram>,
     layer: LayerSurface,
     pointer: Option<wl_pointer::WlPointer>,
 
@@ -118,6 +133,7 @@ fn main() {
         shm,
         pool,
         toplevels: ForeignToplevelList::new(&globals, &qh),
+        ctl: connect_ctl(),
         layer,
         pointer: None,
         text,
@@ -151,6 +167,29 @@ impl Shell {
         }
     }
 
+    /// Ask the compositor to raise the i-th listed window.
+    fn focus_window(&mut self, i: usize) {
+        let Some(id) = self
+            .toplevels
+            .toplevels()
+            .iter()
+            .filter_map(|t| self.toplevels.info(t))
+            .filter(|i| !i.title.is_empty() || !i.app_id.is_empty())
+            .nth(i)
+            .map(|info| info.identifier)
+        else {
+            return;
+        };
+        match self.ctl.as_ref() {
+            Some(c) => {
+                if let Err(e) = c.send(format!("focus {id}").as_bytes()) {
+                    eprintln!("[shell] control send failed: {e}");
+                }
+            }
+            None => eprintln!("[shell] no control socket; cannot focus"),
+        }
+    }
+
     fn draw(&mut self, qh: &QueueHandle<Self>) {
         // Stats are polled, not pushed; once a second is plenty.
         if self.last_stats.elapsed().as_millis() >= 1000 {
@@ -170,6 +209,7 @@ impl Shell {
             .filter_map(|t| self.toplevels.info(t))
             .map(|i| WinEntry {
                 title: if i.title.is_empty() { i.app_id.clone() } else { i.title.clone() },
+                id: i.identifier.clone(),
                 focused: false,
             })
             .filter(|w| !w.title.is_empty())
@@ -358,7 +398,7 @@ impl PointerHandler for Shell {
             Some(Target::Launch(i)) => self.spawn(i),
             // ext-foreign-toplevel-list is read-only: it can name a window but
             // not raise one. Focusing from here needs an activation protocol.
-            Some(Target::Window(i)) => println!("[shell] window {i} clicked (focus not yet wired)"),
+            Some(Target::Window(i)) => self.focus_window(i),
             None => {}
         }
         // Hover changed the frame's contents, so repaint.
