@@ -14,7 +14,6 @@ smithay = { version = "0.7", default-features = false, features = [
     "desktop",
 ] }
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-libc = "0.2"
 
 [[bin]]
 name = "starx-compositor"

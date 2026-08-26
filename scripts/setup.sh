@@ -17,7 +17,7 @@ sudo apt-get install -y --no-install-recommends \
     xz-utils cpio gzip wget curl ca-certificates \
     qemu-system-x86 busybox-static musl-tools \
     libwayland-dev libxkbcommon-dev libinput-dev libseat-dev libudev-dev libgbm-dev \
-    foot
+    foot waybar fonts-font-awesome fonts-inter  epiphany-browser nautilus gnome-text-editor gnome-calculator mpv
 
 say "Setting up Rust"
 if ! command -v rustup >/dev/null 2>&1; then

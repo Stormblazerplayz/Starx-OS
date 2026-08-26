@@ -30,7 +30,7 @@ use smithay::backend::renderer::utils::on_commit_buffer_handler;
 use smithay::backend::renderer::Color32F;
 use smithay::backend::winit::{self, WinitEvent};
 use smithay::desktop::space::SpaceRenderElements;
-use smithay::desktop::{Space, Window, WindowSurfaceType};
+use smithay::desktop::{layer_map_for_output, LayerSurface, Space, Window, WindowSurfaceType};
 use smithay::input::keyboard::FilterResult;
 use smithay::input::pointer::{ButtonEvent, MotionEvent};
 use smithay::input::{Seat, SeatHandler, SeatState};
@@ -38,13 +38,13 @@ use smithay::output::{Mode, Output, PhysicalProperties, Scale, Subpixel};
 use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel;
 use smithay::reexports::wayland_server::backend::{ClientData, ClientId, DisconnectReason};
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
-use smithay::reexports::wayland_server::protocol::{wl_buffer, wl_seat};
+use smithay::reexports::wayland_server::protocol::{wl_buffer, wl_output, wl_seat};
 use smithay::reexports::wayland_server::{Client, Display, ListeningSocket};
 use smithay::reexports::winit::platform::pump_events::PumpStatus;
 use smithay::utils::{Point, Logical, Serial, Transform, SERIAL_COUNTER};
 use smithay::wayland::buffer::BufferHandler;
 use smithay::wayland::compositor::{
-    CompositorClientState, CompositorHandler, CompositorState,
+    with_states, CompositorClientState, CompositorHandler, CompositorState,
 };
 use smithay::wayland::output::{OutputHandler, OutputManagerState};
 // Brings Window::wl_surface() into scope.
@@ -53,16 +53,19 @@ use smithay::wayland::selection::data_device::{
     ClientDndGrabHandler, DataDeviceHandler, DataDeviceState, ServerDndGrabHandler,
 };
 use smithay::wayland::selection::SelectionHandler;
+use smithay::wayland::shell::wlr_layer::{
+    Layer as WlrLayer, LayerSurface as WlrLayerSurface, LayerSurfaceData, WlrLayerShellHandler,
+    WlrLayerShellState,
+};
 use smithay::wayland::shell::xdg::{
     PopupSurface, PositionerState, ToplevelSurface, XdgShellHandler, XdgShellState,
 };
 use smithay::wayland::shm::{ShmHandler, ShmState};
 use smithay::{
-    delegate_compositor, delegate_data_device, delegate_output, delegate_seat, delegate_shm,
-    delegate_xdg_shell,
+    delegate_compositor, delegate_data_device, delegate_layer_shell, delegate_output,
+    delegate_seat, delegate_shm, delegate_xdg_shell,
 };
 
-mod dock;
 mod shadow;
 mod wallpaper;
 
@@ -85,6 +88,12 @@ const GROUND: Color32F = Color32F::new(0.016, 0.071, 0.059, 1.0);
 
 const TERMINAL: &str = "foot";
 
+// The shell bar (waybar) and its Starx theme. Paths resolve because the
+// compositor is built from the repo on /mnt/c; both are one file, versioned.
+const BAR: &str = "waybar";
+const BAR_CONFIG: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../shell/waybar/config.jsonc");
+const BAR_STYLE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../shell/waybar/style.css");
+
 /// linux/input-event-codes.h
 const BTN_RIGHT: u32 = 0x111;
 
@@ -105,10 +114,6 @@ enum Action {
     Spawn,
     CloseFocused,
     ToggleMaximize,
-    /// Launch dock::ITEMS[i].
-    LaunchApp(usize),
-    /// Focus and raise the i-th window in open order.
-    FocusWindow(usize),
 }
 
 /// What a Super+drag is doing to the window under the cursor.
@@ -127,12 +132,12 @@ struct Starx {
     seat_state: SeatState<Self>,
     data_device_state: DataDeviceState,
     _output_manager_state: OutputManagerState,
+    layer_shell_state: WlrLayerShellState,
     seat: Seat<Self>,
 
     socket: String,
     space: Space<Window>,
-    /// Windows in the order they opened — the dock's tile order.
-    order: Vec<Window>,
+    output: Output,
     pointer_loc: Point<f64, Logical>,
     drag: Option<Drag>,
     pending: Vec<Action>,
@@ -144,6 +149,42 @@ impl Starx {
         self.space
             .element_under(point)
             .map(|(w, loc)| (w.clone(), loc))
+    }
+
+    /// Is the point claimed by a shell surface above the windows?
+    fn layer_claims(&self, point: Point<f64, Logical>) -> bool {
+        let map = layer_map_for_output(&self.output);
+        [WlrLayer::Overlay, WlrLayer::Top]
+            .iter()
+            .any(|l| map.layer_under(*l, point).is_some())
+    }
+
+    /// The surface under a point, shell layers included: overlay and top above
+    /// the windows, bottom and background beneath them.
+    fn surface_under(&self, point: Point<f64, Logical>) -> Option<(WlSurface, Point<f64, Logical>)> {
+        let map = layer_map_for_output(&self.output);
+        let layer_hit = |layers: &[WlrLayer]| {
+            layers.iter().find_map(|l| {
+                let layer = map.layer_under(*l, point)?;
+                let geo = map.layer_geometry(layer)?;
+                let (s, loc) = layer.surface_under(point - geo.loc.to_f64(), WindowSurfaceType::ALL)?;
+                Some((s, (geo.loc + loc).to_f64()))
+            })
+        };
+
+        if let Some(hit) = layer_hit(&[WlrLayer::Overlay, WlrLayer::Top]) {
+            return Some(hit);
+        }
+        if let Some((w, wloc)) = self
+            .space
+            .element_under(point)
+            .map(|(w, loc)| (w.clone(), loc))
+        {
+            if let Some((s, sloc)) = w.surface_under(point - wloc.to_f64(), WindowSurfaceType::ALL) {
+                return Some((s, (wloc + sloc).to_f64()));
+            }
+        }
+        layer_hit(&[WlrLayer::Bottom, WlrLayer::Background])
     }
 
     fn focused_window(&self) -> Option<Window> {
@@ -159,13 +200,18 @@ impl Starx {
     }
 
     fn spawn_terminal(&mut self) {
-        self.spawn(TERMINAL);
+        self.spawn(TERMINAL, &[]);
+    }
+
+    fn spawn_bar(&mut self) {
+        self.spawn(BAR, &["-c", BAR_CONFIG, "-s", BAR_STYLE]);
     }
 
     /// Spawn a client against our socket. A missing binary is reported and
     /// otherwise ignored — an uninstalled launcher should not be fatal.
-    fn spawn(&mut self, exec: &str) {
+    fn spawn(&mut self, exec: &str, args: &[&str]) {
         match std::process::Command::new(exec)
+            .args(args)
             .env("WAYLAND_DISPLAY", &self.socket)
             .spawn()
         {
@@ -196,6 +242,27 @@ impl CompositorHandler for Starx {
     fn commit(&mut self, surface: &WlSurface) {
         on_commit_buffer_handler::<Self>(surface);
 
+        // Shell surfaces: (re)arrange the layer map, and send the initial
+        // configure the protocol requires before a client may attach a buffer.
+        let layer_hit = {
+            let map = layer_map_for_output(&self.output);
+            map.layer_for_surface(surface, WindowSurfaceType::TOPLEVEL).cloned()
+        };
+        if let Some(layer) = layer_hit {
+            layer_map_for_output(&self.output).arrange();
+            let initial_sent = with_states(surface, |states| {
+                states
+                    .data_map
+                    .get::<LayerSurfaceData>()
+                    .map(|d| d.lock().unwrap().initial_configure_sent)
+            })
+            .unwrap_or(true);
+            if !initial_sent {
+                layer.layer_surface().send_configure();
+            }
+            return;
+        }
+
         // Windows need to hear about commits to track their own buffer state.
         if let Some(window) = self
             .space
@@ -225,7 +292,6 @@ impl XdgShellHandler for Starx {
 
         let window = Window::new_wayland_window(surface);
         self.space.map_element(window.clone(), pos, true);
-        self.order.push(window.clone());
         println!("[starx] window mapped at {:?}", pos);
 
         // Focus it immediately — a new window you have to click before typing
@@ -246,7 +312,6 @@ impl XdgShellHandler for Starx {
             .cloned();
 
         if let Some(window) = closing {
-            self.order.retain(|w| w != &window);
             self.space.unmap_elem(&window);
             println!("[starx] window closed");
         }
@@ -294,6 +359,38 @@ impl SeatHandler for Starx {
     }
 }
 
+impl WlrLayerShellHandler for Starx {
+    fn shell_state(&mut self) -> &mut WlrLayerShellState {
+        &mut self.layer_shell_state
+    }
+
+    fn new_layer_surface(
+        &mut self,
+        surface: WlrLayerSurface,
+        _wl_output: Option<wl_output::WlOutput>,
+        _layer: WlrLayer,
+        namespace: String,
+    ) {
+        // Single output; a client preference cannot point anywhere else.
+        println!("[starx] shell surface: {namespace}");
+        let mut map = layer_map_for_output(&self.output);
+        if let Err(e) = map.map_layer(&LayerSurface::new(surface, namespace)) {
+            eprintln!("[starx] could not map shell surface: {e:?}");
+        }
+    }
+
+    fn layer_destroyed(&mut self, surface: WlrLayerSurface) {
+        let mut map = layer_map_for_output(&self.output);
+        let gone = map
+            .layers()
+            .find(|l| l.layer_surface() == &surface)
+            .cloned();
+        if let Some(l) = gone {
+            map.unmap_layer(&l);
+        }
+    }
+}
+
 impl OutputHandler for Starx {}
 
 impl SelectionHandler for Starx {
@@ -317,6 +414,7 @@ delegate_shm!(Starx);
 delegate_seat!(Starx);
 delegate_data_device!(Starx);
 delegate_output!(Starx);
+delegate_layer_shell!(Starx);
 
 #[derive(Default)]
 struct ClientState {
@@ -338,6 +436,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut display: Display<Starx> = Display::new()?;
     let dh = display.handle();
 
+    // The output exists before the state because layer-shell handlers need it.
+    let output = Output::new(
+        "starx-0".to_string(),
+        PhysicalProperties {
+            size: (0, 0).into(),
+            subpixel: Subpixel::Unknown,
+            make: "Starx".into(),
+            model: "Virtual".into(),
+        },
+    );
+
     let listener = ListeningSocket::bind_auto(SOCKET_BASE, 1..32)?;
     let socket = listener
         .socket_name()
@@ -354,10 +463,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         seat_state,
         data_device_state: DataDeviceState::new::<Starx>(&dh),
         _output_manager_state: OutputManagerState::new_with_xdg_output::<Starx>(&dh),
+        layer_shell_state: WlrLayerShellState::new::<Starx>(&dh),
         seat,
         socket: socket.clone(),
         space: Space::default(),
-        order: Vec::new(),
+        output: output.clone(),
         pointer_loc: (0.0, 0.0).into(),
         drag: None,
         pending: Vec::new(),
@@ -370,15 +480,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let pointer = state.seat.add_pointer();
 
     // Clients refuse to map a window if no monitor is advertised.
-    let output = Output::new(
-        "starx-0".to_string(),
-        PhysicalProperties {
-            size: (0, 0).into(),
-            subpixel: Subpixel::Unknown,
-            make: "Starx".into(),
-            model: "Virtual".into(),
-        },
-    );
     let _output_global = output.create_global::<Starx>(&dh);
     let mode = Mode {
         size: backend.window_size(),
@@ -401,11 +502,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Uploaded once. Regenerating per frame would be pointless — it never
     // changes — and a stable Id keeps damage tracking from redrawing every frame.
     let wallpaper_id = Id::new();
-    let dock_id = Id::new();
     let mut wallpaper: Option<(GlesTexture, i32, i32)> = None;
-    let mut dock_tex: Option<(GlesTexture, i32, i32)> = None;
-    // Cheap change-detector: regenerate the dock only when what it shows moves.
-    let mut dock_sig = String::new();
 
     // Shadows are identical for identical window sizes, and windows rarely
     // resize, so generate on miss and keep them.
@@ -418,6 +515,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         "[starx] Super+Return new terminal | Super+Q close | Super+F maximize\n\
          [starx] Super+left-drag move | Super+right-drag resize | click to focus"
     );
+    state.spawn_bar();
     state.spawn_terminal();
 
     let mut clients = Vec::new();
@@ -495,10 +593,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     None => {}
                 }
 
-                let under = state.window_under(loc).and_then(|(w, wloc)| {
-                    w.surface_under(loc - wloc.to_f64(), WindowSurfaceType::ALL)
-                        .map(|(s, sloc)| (s, (wloc + sloc).to_f64()))
-                });
+                let under = state.surface_under(loc);
 
                 pointer.motion(
                     &mut state,
@@ -520,20 +615,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 if button_state == smithay::backend::input::ButtonState::Pressed {
                     let modifiers_logo = keyboard.modifier_state().logo;
 
-                    // The dock is composited above everything, so it must also
-                    // claim clicks before any window does.
-                    let osz = backend.window_size().to_logical(1);
-                    let n = state.order.len();
-                    let dw = dock::width(n);
-                    let dx = ((osz.w - dw) / 2).max(0);
-                    let dy = osz.h - dock::EDGE_GAP - dock::H;
-                    if let Some(t) = dock::hit(loc.x - dx as f64, loc.y - dy as f64, n) {
-                        state.pending.push(match t {
-                            dock::Target::Launch(i) => Action::LaunchApp(i),
-                            dock::Target::Window(i) => Action::FocusWindow(i),
-                        });
+                    // Shell surfaces sit above the windows: a click they
+                    // claim must not focus or drag a window underneath. The
+                    // pointer focus set by motion already routes the button.
+                    if state.layer_claims(loc) {
                         return;
                     }
+
 
                     if let Some((window, wloc)) = state.window_under(loc) {
                         state.space.raise_element(&window, true);
@@ -584,22 +672,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         }
                     }
                 }
-                Action::LaunchApp(i) => {
-                    if let Some(item) = dock::ITEMS.get(i) {
-                        state.spawn(item.exec);
-                    }
-                }
-                Action::FocusWindow(i) => {
-                    if let Some(window) = state.order.get(i).cloned() {
-                        state.space.raise_element(&window, true);
-                        if let (Some(kb), Some(surface)) =
-                            (state.seat.get_keyboard(), window.wl_surface())
-                        {
-                            let sf = surface.into_owned();
-                            kb.set_focus(&mut state, Some(sf), SERIAL_COUNTER.next_serial());
-                        }
-                    }
-                }
                 Action::ToggleMaximize => {
                     if let Some(window) = state.focused_window() {
                         if let Some(toplevel) = window.toplevel() {
@@ -610,13 +682,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     s.size = None;
                                 } else {
                                     s.states.set(xdg_toplevel::State::Maximized);
-                                    s.size = Some(mode.size.to_logical(1));
+                                    // The area the shell bar has not reserved.
+                                    let zone =
+                                        layer_map_for_output(&state.output).non_exclusive_zone();
+                                    s.size = Some(zone.size);
                                 }
                                 !on
                             });
                             toplevel.send_pending_configure();
                             if maximized {
-                                state.space.map_element(window, (0, 0), true);
+                                let loc =
+                                    layer_map_for_output(&state.output).non_exclusive_zone().loc;
+                                state.space.map_element(window, loc, true);
                             }
                         }
                     }
@@ -625,6 +702,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
 
         state.space.refresh();
+        layer_map_for_output(&output).cleanup();
 
         {
             let output_size = backend.window_size().to_logical(1);
@@ -687,53 +765,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         Kind::Unspecified,
                     ),
                 ));
-            }
-
-            // --- dock: topmost -------------------------------------------
-            let focus = state.seat.get_keyboard().and_then(|k| k.current_focus());
-            let win_flags: Vec<bool> = state
-                .order
-                .iter()
-                .map(|w| {
-                    w.wl_surface()
-                        .zip(focus.as_ref())
-                        .map(|(s, f)| *s == *f)
-                        .unwrap_or(false)
-                })
-                .collect();
-            let (clock, date) = dock::now();
-
-            let sig = format!("{}|{:?}|{}|{}", win_flags.len(), win_flags, clock, date);
-            if sig != dock_sig || dock_tex.is_none() {
-                let ds = dock::State { windows: win_flags.clone(), clock, date };
-                let (buf, dw, dh) = dock::generate(&ds);
-                match renderer.import_memory(&buf, Fourcc::Argb8888, (dw, dh).into(), false) {
-                    Ok(t) => {
-                        dock_tex = Some((t, dw, dh));
-                        dock_sig = sig;
-                    }
-                    Err(e) => eprintln!("[starx] dock upload failed: {e:?}"),
-                }
-            }
-            if let Some((tex, dw, dh)) = dock_tex.clone() {
-                let dx = ((output_size.w - dw) / 2).max(0);
-                let dy = output_size.h - dock::EDGE_GAP - dh;
-                elements.insert(
-                    0,
-                    StarxElement::Wallpaper(TextureRenderElement::from_static_texture(
-                        dock_id.clone(),
-                        renderer.context_id(),
-                        (dx as f64, dy as f64),
-                        tex,
-                        1,
-                        Transform::Normal,
-                        Some(1.0),
-                        None,
-                        Some((dw, dh).into()),
-                        None,
-                        Kind::Unspecified,
-                    )),
-                );
             }
 
             // --- wallpaper: bottom ---------------------------------------

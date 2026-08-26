@@ -1,0 +1,79 @@
+/* Starx bar theme — charcoal glass, wallpaper accent palette. */
+
+* {
+    font-family: "Font Awesome 6 Free", "Font Awesome 5 Free", "Inter",
+        "Segoe UI", sans-serif;
+    font-size: 14px;
+    font-weight: 600;
+    min-height: 0;
+}
+
+window#waybar {
+    background: rgba(18, 19, 28, 0.86);
+    border: 1px solid rgba(255, 255, 255, 0.09);
+    border-top-color: rgba(255, 255, 255, 0.22);
+    border-radius: 14px;
+    color: #d7d9e4;
+}
+
+tooltip {
+    background: rgba(24, 25, 36, 0.95);
+    border: 1px solid rgba(255, 255, 255, 0.10);
+    border-radius: 10px;
+}
+
+/* Launchers: gradient tiles from the wallpaper palette. */
+#custom-terminal,
+#custom-browser,
+#custom-files,
+#custom-editor,
+#custom-calc {
+    color: #0d0e14;
+    border-radius: 10px;
+    margin: 5px 2px;
+    padding: 0 11px;
+}
+
+#custom-terminal {
+    background: linear-gradient(135deg, #22d3ee, #0ea5e9);
+}
+#custom-browser {
+    background: linear-gradient(135deg, #5aa5ec, #2563eb);
+}
+#custom-files {
+    background: linear-gradient(135deg, #8b5cf6, #6366f1);
+}
+#custom-editor {
+    background: linear-gradient(135deg, #c4b5fd, #a78bfa);
+}
+#custom-calc {
+    background: linear-gradient(135deg, #e879f9, #d946ef);
+}
+
+#custom-terminal:hover,
+#custom-browser:hover,
+#custom-files:hover,
+#custom-editor:hover,
+#custom-calc:hover {
+    color: #ffffff;
+}
+
+/* Centre clock, big and quiet. */
+#clock {
+    font-size: 15px;
+    font-weight: 700;
+    color: #eceef6;
+    padding: 0 14px;
+}
+
+/* Right side: stats and date as subtle chips. */
+#cpu,
+#memory,
+#clock.date {
+    background: rgba(255, 255, 255, 0.06);
+    border-radius: 10px;
+    margin: 6px 2px;
+    padding: 0 10px;
+    color: #aab0c4;
+    font-weight: 500;
+}
