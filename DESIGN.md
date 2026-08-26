@@ -123,13 +123,22 @@ DRM/KMS backend, reading `/sys/class/power_supply` and friends.
 
 ## Still open
 
-- **Rounded window corners.** `GlesRenderer::override_default_tex_program`
-  exists and is the right hook, but it applies to a whole pass, and
-  `damage_tracker.render_output` draws every element in one — so the override
-  would round the wallpaper and shadows too. Doing this properly means
-  splitting rendering into groups (wallpaper, windows, shell) with the override
-  toggled between them, which costs the single-pass damage tracking. Worth
-  doing; not worth doing carelessly.
+- **Rounded window corners.** The hook is
+  `GlesFrame::override_default_tex_program`, and note it is on the *frame*, not
+  the renderer — it lives only for that frame. `damage_tracker.render_output`
+  builds its frame internally and never exposes it, so using the override means
+  taking over drawing: `renderer.render(...)` for the frame, set the override,
+  then call `element.draw(..)` per element yourself, keeping
+  `damage_tracker.damage_output(age, &elements)` purely to decide *whether* to
+  render. That part is now affordable — the loop already only renders on damage.
+  What it costs is render_output's ordering, clipping and opaque-region
+  handling, which would have to be reimplemented correctly.
+
+  A single global override may be enough on its own: if the shader rounds in
+  pixel space using `1.0 / fwidth(v_coords)` to recover each element size, it
+  applies correctly to any element, and the side effects are benign — the
+  wallpaper gets rounded screen corners, while shadow and shell textures are
+  already transparent at their corners so nothing changes.
 - **Backdrop blur.** The M2 wgpu render graph (`renderer.rs`, `shaders.wgsl`)
   is parked out of the module tree, awaiting reintegration as a GLES pass.
 - **Server-side decorations**, so every app gets consistent chrome rather than
