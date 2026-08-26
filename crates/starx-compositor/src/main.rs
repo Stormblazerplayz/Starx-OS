@@ -980,12 +980,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     // elements() runs bottom to top, so raising the bottom-most
                     // window brings the least recently raised one forward —
                     // repeat and you cycle the whole stack.
-                    if let Some(next) = state.space.elements().next().cloned() {
+                    //
+                    // Bound to a local first: in an `if let`, the temporary
+                    // holding the iterator's borrow of state.space lives for the
+                    // whole body and collides with raise_element.
+                    let next = state.space.elements().next().cloned();
+                    if let Some(next) = next {
                         state.space.raise_element(&next, true);
-                        if let (Some(kb), Some(surface)) =
-                            (state.seat.get_keyboard(), next.wl_surface())
-                        {
-                            let sf = surface.into_owned();
+                        let kb = state.seat.get_keyboard();
+                        let surface = next.wl_surface().map(|s| s.into_owned());
+                        if let (Some(kb), Some(sf)) = (kb, surface) {
                             kb.set_focus(&mut state, Some(sf), SERIAL_COUNTER.next_serial());
                         }
                     }
