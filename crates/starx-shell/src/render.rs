@@ -313,6 +313,7 @@ pub fn draw(
     date: &str,
     wins: &[WinEntry],
     hover: Option<Target>,
+    available: &[bool],
 ) {
     pm.fill(Color::TRANSPARENT);
 
@@ -355,17 +356,28 @@ pub fn draw(
         }
     }
 
-    // Launchers.
+    // Launchers. A program that is not installed gets a flat grey tile rather
+    // than its gradient, so the bar never offers an action it cannot perform.
     for (i, (l, r)) in LAUNCHERS.iter().zip(&layout.tiles).enumerate() {
-        let lifted = if hover == Some(Target::Launch(i)) {
+        let live = available.get(i).copied().unwrap_or(true);
+        let lifted = if live && hover == Some(Target::Launch(i)) {
             Rect::from_xywh(r.left(), r.top() - 1.5, r.width(), r.height()).unwrap_or(*r)
         } else {
             *r
         };
         if let Some(p) = round_rect(lifted, TILE_RADIUS) {
-            fill(pm, &p, &gradient(lifted, l.from, l.to));
+            if live {
+                fill(pm, &p, &gradient(lifted, l.from, l.to));
+            } else {
+                fill(pm, &p, &solid(Color::from_rgba8(255, 255, 255, 20)));
+            }
         }
-        icon(pm, lifted, l.icon, Color::from_rgba8(12, 13, 20, 235));
+        let ink = if live {
+            Color::from_rgba8(12, 13, 20, 235)
+        } else {
+            Color::from_rgba8(150, 158, 182, 190)
+        };
+        icon(pm, lifted, l.icon, ink);
     }
 
     // Open windows: a chip each, accented and brighter when focused, with a

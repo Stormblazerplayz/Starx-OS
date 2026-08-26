@@ -86,6 +86,8 @@ struct Shell {
 
     text: Text,
     stats: Stats,
+    /// Which launchers have their program installed.
+    available: Vec<bool>,
 
     width: u32,
     height: u32,
@@ -159,6 +161,7 @@ fn main() {
         pointer: None,
         text,
         stats: Stats::new(),
+        available: LAUNCHERS.iter().map(|l| sys::on_path(l.exec)).collect(),
         width: 600,
         height: render::H as u32,
         configured: false,
@@ -170,7 +173,17 @@ fn main() {
     };
     shell.stats.refresh();
 
-    println!("[shell] starx-shell up");
+    let missing: Vec<&str> = LAUNCHERS
+        .iter()
+        .zip(&shell.available)
+        .filter(|(_, ok)| !**ok)
+        .map(|(l, _)| l.label)
+        .collect();
+    if missing.is_empty() {
+        println!("[shell] starx-shell up");
+    } else {
+        println!("[shell] starx-shell up — not installed: {}", missing.join(", "));
+    }
     loop {
         if queue.blocking_dispatch(&mut shell).is_err() || shell.exit {
             break;
@@ -212,7 +225,8 @@ fn snapshot(path: &str) {
     // The bar is translucent; on a transparent PNG its own contrast is
     // impossible to judge, so composite it over the wallpaper charcoal.
     pm.fill(tiny_skia::Color::from_rgba8(30, 31, 41, 255));
-    render::draw(&mut pm, &mut text, &layout, &stats, &clock, &date, &wins, None);
+    let available: Vec<bool> = LAUNCHERS.iter().map(|l| sys::on_path(l.exec)).collect();
+    render::draw(&mut pm, &mut text, &layout, &stats, &clock, &date, &wins, None, &available);
 
     // Optional integer magnification, nearest-neighbour: shows exactly the
     // pixels the user sees, just large enough to judge 32px icon detail.
@@ -248,6 +262,10 @@ fn snapshot(path: &str) {
 impl Shell {
     fn spawn(&self, i: usize) {
         let Some(l) = LAUNCHERS.get(i) else { return };
+        if !self.available.get(i).copied().unwrap_or(true) {
+            eprintln!("[shell] {} is not installed", l.label);
+            return;
+        }
         match Command::new(l.exec).args(l.args).spawn() {
             Ok(_) => println!("[shell] launched {}", l.label),
             // A launcher for an app that is not installed should say so, not die.
@@ -374,6 +392,7 @@ impl Shell {
             &date,
             &wins,
             self.hover,
+            &self.available,
         );
 
         // tiny-skia is premultiplied RGBA; wl_shm Argb8888 is premultiplied

@@ -159,6 +159,9 @@ struct Starx {
     seat: Seat<Self>,
 
     socket: String,
+    /// The shell process, so it can be supervised.
+    bar: Option<std::process::Child>,
+    bar_restarts: u32,
     ctl: Option<UnixDatagram>,
     /// Address the shell bound, learned from its first message.
     shell_addr: Option<std::os::unix::net::SocketAddr>,
@@ -323,6 +326,33 @@ impl Starx {
         self.spawn(TERMINAL, &[]);
     }
 
+    /// Restart the shell if it has exited.
+    ///
+    /// Without this a shell that crashes leaves the desktop with no bar and no
+    /// way to get one back. Reaped first so the child does not linger as a
+    /// zombie, and rate-limited so a shell that fails at startup cannot become
+    /// a spawn loop.
+    fn supervise_bar(&mut self) {
+        let Some(child) = self.bar.as_mut() else { return };
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                self.bar = None;
+                if self.bar_restarts < 5 {
+                    self.bar_restarts += 1;
+                    eprintln!(
+                        "[starx] shell exited ({status}), restarting ({}/5)",
+                        self.bar_restarts
+                    );
+                    self.spawn_bar();
+                } else {
+                    eprintln!("[starx] shell keeps exiting; not restarting again");
+                }
+            }
+            // Still running, or we cannot tell — either way, leave it alone.
+            _ => {}
+        }
+    }
+
     /// Launch the shell. It lives beside us in the same target directory, so
     /// resolve it relative to our own binary rather than trusting PATH.
     fn spawn_bar(&mut self) {
@@ -330,9 +360,19 @@ impl Starx {
             .ok()
             .and_then(|p| p.parent().map(|d| d.join(BAR)))
             .filter(|p| p.exists());
-        match sibling {
-            Some(p) => self.spawn(&p.to_string_lossy(), &[]),
-            None => self.spawn(BAR, &[]),
+        let exec = sibling
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_else(|| BAR.to_string());
+
+        match std::process::Command::new(&exec)
+            .env("WAYLAND_DISPLAY", &self.socket)
+            .spawn()
+        {
+            Ok(child) => {
+                println!("[starx] launched {exec}");
+                self.bar = Some(child);
+            }
+            Err(e) => eprintln!("[starx] could not launch shell: {e}"),
         }
     }
 
@@ -666,6 +706,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         foreign_toplevel_list: ForeignToplevelListState::new::<Starx>(&dh),
         seat,
         socket: socket.clone(),
+        bar: None,
+        bar_restarts: 0,
         ctl: {
             let path = ctl_path(&socket);
             let _ = std::fs::remove_file(&path);
@@ -921,6 +963,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
         state.drain_control();
         state.report_focus();
+        state.supervise_bar();
         state.space.refresh();
         layer_map_for_output(&output).cleanup();
 

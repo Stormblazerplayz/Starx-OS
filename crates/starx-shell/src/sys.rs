@@ -107,3 +107,15 @@ pub fn clock() -> (String, String) {
     let _ = write!(date, "{:04}/{:02}/{:02}", tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday);
     (time, date)
 }
+
+/// Is `exec` runnable — i.e. present on PATH?
+///
+/// The bar dims launchers whose program is not installed. A tile that looks
+/// active but silently does nothing is worse than one that says it cannot.
+pub fn on_path(exec: &str) -> bool {
+    if exec.contains('/') {
+        return std::path::Path::new(exec).exists();
+    }
+    let Ok(path) = std::env::var("PATH") else { return false };
+    std::env::split_paths(&path).any(|dir| dir.join(exec).exists())
+}
