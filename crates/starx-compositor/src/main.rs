@@ -777,9 +777,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // an inverted scene, but the output transform is a statement about how the
     // display is physically mounted, so it also mirrors layout and input. A
     // screenshot of the composited framebuffer settled it.
+    // Flipped180 — a vertical flip — converts the winit/EGL framebuffer's
+    // bottom-left origin to Smithay's top-left logical space. Verified against
+    // a screenshot, not reasoned about: an earlier attempt to "fix" this by
+    // switching to Normal was chasing a separate layer-positioning bug, and the
+    // screenshot tool was itself flipped at the time, so it agreed with the
+    // mistake. STARX_TRANSFORM stays for re-checking on other backends.
+    let out_transform = match std::env::var("STARX_TRANSFORM").as_deref() {
+        Ok("normal") => Transform::Normal,
+        Ok("180") => Transform::_180,
+        Ok("flipped") => Transform::Flipped,
+        _ => Transform::Flipped180,
+    };
+    println!("[starx] transform {out_transform:?}");
     output.change_current_state(
         Some(mode),
-        Some(Transform::Normal),
+        Some(out_transform),
         Some(Scale::Integer(1)),
         Some((0, 0).into()),
     );
@@ -1189,6 +1202,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     {
                         Ok(rgba) => {
                             let (w, h) = (backend_size.w as u32, backend_size.h as u32);
+                            // The readback comes out bottom-up, so writing rows
+                            // straight to a PNG yields a vertical mirror of what
+                            // is on screen — which once made a broken display
+                            // look correct. Flip so the file matches the glass.
+                            let stride = (w * 4) as usize;
+                            let mut rgba: Vec<u8> = rgba
+                                .chunks_exact(stride)
+                                .rev()
+                                .flat_map(|row| row.iter().copied())
+                                .collect();
+                            rgba.truncate(stride * h as usize);
                             if let Ok(f) = std::fs::File::create(path) {
                                 let mut enc = png::Encoder::new(std::io::BufWriter::new(f), w, h);
                                 enc.set_color(png::ColorType::Rgba);
