@@ -12,6 +12,7 @@
 //! Runs nested in a window under WSLg for development; the same code moves to
 //! DRM/KMS on real hardware by swapping the backend.
 
+use std::collections::HashMap;
 use std::os::unix::io::OwnedFd;
 use std::sync::Arc;
 
@@ -61,6 +62,7 @@ use smithay::{
     delegate_xdg_shell,
 };
 
+mod shadow;
 mod wallpaper;
 
 // One element type for the whole frame. The damage tracker takes a single
@@ -89,6 +91,13 @@ const BTN_RIGHT: u32 = 0x111;
 const SYM_RETURN: u32 = 0xff0d;
 const SYM_Q: u32 = 0x0071;
 const SYM_F: u32 = 0x0066;
+
+/// Stable render-element id for a window's shadow.
+///
+/// Lives in the window's UserDataMap so it survives across frames — a fresh Id
+/// each frame would make the damage tracker treat the shadow as new and redraw
+/// the whole output every time.
+struct ShadowId(Id);
 
 /// Deferred so shortcut handling doesn't have to borrow state twice.
 enum Action {
@@ -378,6 +387,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     )?;
     let wallpaper_id = Id::new();
 
+    // Shadows are identical for identical window sizes, and windows rarely
+    // resize, so generate on miss and keep them.
+    let mut shadow_cache: HashMap<(i32, i32), GlesTexture> = HashMap::new();
+
     let mut damage_tracker = OutputDamageTracker::from_output(&output);
 
     println!("[starx] WAYLAND_DISPLAY={socket}  output {}x{}", mode.size.w, mode.size.h);
@@ -571,6 +584,59 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .render_elements_for_output(renderer, &output, 1.0)
                 .map(|v| v.into_iter().map(StarxElement::Space).collect())
                 .unwrap_or_default();
+
+            // Below the windows, above the wallpaper.
+            for window in state.space.elements() {
+                let Some(loc) = state.space.element_location(window) else { continue };
+                let geo = window.geometry().size;
+                if geo.w <= 0 || geo.h <= 0 {
+                    continue;
+                }
+
+                let tex = match shadow_cache.get(&(geo.w, geo.h)) {
+                    Some(t) => t.clone(),
+                    None => {
+                        let (buf, tw, th) = shadow::generate(geo.w, geo.h);
+                        match renderer.import_memory(
+                            &buf,
+                            Fourcc::Argb8888,
+                            (tw, th).into(),
+                            false,
+                        ) {
+                            Ok(t) => {
+                                shadow_cache.insert((geo.w, geo.h), t.clone());
+                                t
+                            }
+                            Err(e) => {
+                                eprintln!("[starx] shadow upload failed: {e:?}");
+                                continue;
+                            }
+                        }
+                    }
+                };
+
+                let id = window
+                    .user_data()
+                    .get_or_insert(|| ShadowId(Id::new()))
+                    .0
+                    .clone();
+
+                elements.push(StarxElement::Wallpaper(
+                    TextureRenderElement::from_static_texture(
+                        id,
+                        renderer.context_id(),
+                        ((loc.x - shadow::PAD) as f64, (loc.y - shadow::PAD) as f64),
+                        tex,
+                        1,
+                        Transform::Normal,
+                        Some(1.0),
+                        None,
+                        Some((geo.w + shadow::PAD * 2, geo.h + shadow::PAD * 2).into()),
+                        None,
+                        Kind::Unspecified,
+                    ),
+                ));
+            }
 
             // Last = bottom.
             elements.push(StarxElement::Wallpaper(
