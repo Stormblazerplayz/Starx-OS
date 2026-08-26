@@ -131,8 +131,19 @@ DRM/KMS backend, reading `/sys/class/power_supply` and friends.
   then call `element.draw(..)` per element yourself, keeping
   `damage_tracker.damage_output(age, &elements)` purely to decide *whether* to
   render. That part is now affordable — the loop already only renders on damage.
-  What it costs is render_output's ordering, clipping and opaque-region
-  handling, which would have to be reimplemented correctly.
+
+  What it costs is render_output's per-element bookkeeping, and that cannot be
+  reproduced faithfully: it intersects the frame damage with each element's
+  geometry and subtracts the opaque regions of everything above it, using
+  `self.damage`, `self.opaque_regions` and `self.opaque_regions_index`, all
+  private to Smithay. `damage_output` exposes only the combined frame damage.
+
+  The workable version is therefore simpler rather than equivalent: draw every
+  element with full-element damage and no opaque-region culling, back to front
+  (`elements.iter().rev()`, since our list is topmost-first). That redraws the
+  whole scene whenever anything changes, which is affordable now that idle
+  frames cost nothing — it trades intra-frame damage optimisation for the
+  shader hook.
 
   A single global override may be enough on its own: if the shader rounds in
   pixel space using `1.0 / fwidth(v_coords)` to recover each element size, it
