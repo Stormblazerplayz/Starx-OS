@@ -19,11 +19,16 @@ use smithay::backend::input::{
     AbsolutePositionEvent, Event, InputEvent, KeyState, KeyboardKeyEvent, PointerButtonEvent,
 };
 use smithay::backend::renderer::damage::OutputDamageTracker;
+use smithay::backend::allocator::Fourcc;
 use smithay::backend::renderer::element::surface::WaylandSurfaceRenderElement;
-use smithay::backend::renderer::gles::GlesRenderer;
+use smithay::backend::renderer::element::texture::TextureRenderElement;
+use smithay::backend::renderer::element::{Id, Kind};
+use smithay::backend::renderer::{ImportMem, Renderer};
+use smithay::backend::renderer::gles::{GlesRenderer, GlesTexture};
 use smithay::backend::renderer::utils::on_commit_buffer_handler;
 use smithay::backend::renderer::Color32F;
 use smithay::backend::winit::{self, WinitEvent};
+use smithay::desktop::space::SpaceRenderElements;
 use smithay::desktop::{Space, Window, WindowSurfaceType};
 use smithay::input::keyboard::FilterResult;
 use smithay::input::pointer::{ButtonEvent, MotionEvent};
@@ -55,6 +60,17 @@ use smithay::{
     delegate_compositor, delegate_data_device, delegate_output, delegate_seat, delegate_shm,
     delegate_xdg_shell,
 };
+
+mod wallpaper;
+
+// One element type for the whole frame. The damage tracker takes a single
+// slice, and we need windows and the wallpaper in the same list so we control
+// z-order — first element is topmost, so the wallpaper goes last.
+smithay::backend::renderer::element::render_elements! {
+    StarxElement<=GlesRenderer>;
+    Space = SpaceRenderElements<GlesRenderer, WaylandSurfaceRenderElement<GlesRenderer>>,
+    Wallpaper = TextureRenderElement<GlesTexture>,
+}
 
 /// Socket basename. The actual name is chosen at bind time from the first free
 /// slot — a crashed run leaves its socket file behind, and hardcoding one name
@@ -352,6 +368,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     output.set_preferred(mode);
     state.space.map_output(&output, (0, 0));
 
+    // Uploaded once. Regenerating per frame would be pointless — it never
+    // changes — and a stable Id keeps damage tracking from redrawing every frame.
+    let wallpaper_tex = backend.renderer().import_memory(
+        &wallpaper::generate(),
+        Fourcc::Argb8888,
+        (wallpaper::W, wallpaper::H).into(),
+        false,
+    )?;
+    let wallpaper_id = Id::new();
+
     let mut damage_tracker = OutputDamageTracker::from_output(&output);
 
     println!("[starx] WAYLAND_DISPLAY={socket}  output {}x{}", mode.size.w, mode.size.h);
@@ -537,23 +563,33 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         state.space.refresh();
 
         {
+            let output_size = backend.window_size().to_logical(1);
             let (renderer, mut framebuffer) = backend.bind()?;
-            smithay::desktop::space::render_output::<
-                _,
-                WaylandSurfaceRenderElement<GlesRenderer>,
-                _,
-                _,
-            >(
-                &output,
-                renderer,
-                &mut framebuffer,
-                1.0,
-                0,
-                [&state.space],
-                &[],
-                &mut damage_tracker,
-                GROUND,
-            )?;
+
+            let mut elements: Vec<StarxElement> = state
+                .space
+                .render_elements_for_output(renderer, &output, 1.0)
+                .map(|v| v.into_iter().map(StarxElement::Space).collect())
+                .unwrap_or_default();
+
+            // Last = bottom.
+            elements.push(StarxElement::Wallpaper(
+                TextureRenderElement::from_static_texture(
+                    wallpaper_id.clone(),
+                    renderer.context_id(),
+                    (0.0, 0.0),
+                    wallpaper_tex.clone(),
+                    1,
+                    Transform::Normal,
+                    Some(1.0),
+                    None,
+                    Some(output_size),
+                    None,
+                    Kind::Unspecified,
+                ),
+            ));
+
+            damage_tracker.render_output(renderer, &mut framebuffer, 0, &elements, GROUND)?;
 
             // Let every window draw its next frame. Skip this and clients render
             // once then freeze.
