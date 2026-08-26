@@ -66,10 +66,10 @@ EOF
 say "Bootstrapping $SUITE (this pulls a few hundred MB)"
 echo "  packages: $(echo "$PACKAGES" | tr ',' ' ' | wc -w)"
 
-# --variant=important gives a usable base without recommends pulling a desktop.
+# --variant=minbase gives a usable base without recommends pulling a desktop.
 fakeroot mmdebstrap \
     --mode="$MODE" \
-    --variant=important \
+    --variant=minbase \
     --include="$PACKAGES" \
     --components="main,universe" \
     --dpkgopt="path-exclude=/lib/firmware/*" \

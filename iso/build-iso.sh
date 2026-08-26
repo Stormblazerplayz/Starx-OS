@@ -44,18 +44,53 @@ install -Dm755 "$TARGET/starx-init"       "$BUILD/rootfs/usr/bin/starx-init"
 
 # Start Starx on tty1 once the system is up. A unit rather than a login shell,
 # because the compositor needs a seat and DRM master, which logind arranges.
+# Shipped but NOT enabled: the compositor needs its DRM/KMS backend before it
+# can drive a VM display. Enable later with: systemctl enable starx
 install -Dm644 "$ROOT/iso/starx.service" "$BUILD/rootfs/etc/systemd/system/starx.service"
 mkdir -p "$BUILD/rootfs/etc/systemd/system/multi-user.target.wants"
-ln -sf ../starx.service \
-    "$BUILD/rootfs/etc/systemd/system/multi-user.target.wants/starx.service"
 
 # A live system with no password prompt: there is no account to guess at, and
 # the image is read-only anyway.
-mkdir -p "$BUILD/rootfs/etc/systemd/system/getty@tty2.service.d"
-cat > "$BUILD/rootfs/etc/systemd/system/getty@tty2.service.d/autologin.conf" <<'EOF'
+mkdir -p "$BUILD/rootfs/etc/systemd/system/getty@tty1.service.d"
+cat > "$BUILD/rootfs/etc/systemd/system/getty@tty1.service.d/autologin.conf" <<'EOF'
 [Service]
 ExecStart=
 ExecStart=-/sbin/agetty --autologin root --noclear %I $TERM
+EOF
+
+# chrootless bootstrapping unpacks packages but cannot always run their
+# configure step, since that wants a real root. Finish it on the first boot,
+# where one exists.
+cat > "$BUILD/rootfs/etc/systemd/system/starx-firstboot.service" <<EOF
+[Unit]
+Description=Finish package configuration on first boot
+DefaultDependencies=no
+After=local-fs.target
+Before=multi-user.target
+ConditionPathExists=!/var/lib/starx-configured
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/dpkg --configure -a --force-all
+ExecStart=/bin/touch /var/lib/starx-configured
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target
+EOF
+ln -sf ../starx-firstboot.service     "$BUILD/rootfs/etc/systemd/system/multi-user.target.wants/starx-firstboot.service"
+
+cat > "$BUILD/rootfs/etc/motd" <<EOF
+
+  Starx - live system
+
+  A real Ubuntu base, so real package management works:
+
+      apt update && apt install <anything>
+
+  Installs land in RAM and do not survive a reboot, which is the
+  normal bargain for a live image.
+
 EOF
 
 echo 'starx' > "$BUILD/rootfs/etc/hostname"
