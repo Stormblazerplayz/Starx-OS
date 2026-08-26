@@ -109,6 +109,26 @@ sed -i 's/\r$//' scripts/*.sh && chmod +x scripts/*.sh
 
 **Build fails on a missing package** — rerun `./scripts/setup.sh`.
 
+**Installing apps without sudo.** `setup.sh` needs a password, but three
+things do not, and between them they cover the whole desktop:
+
+```sh
+# 1. Upstream tarballs — extract and run.
+wget -O ff.tar.xz "https://download.mozilla.org/?product=firefox-latest-ssl&os=linux64&lang=en-US"
+tar -xf ff.tar.xz -C ~/.local/opt
+
+# 2. Debian packages — download and unpack, no install step.
+apt-get download pcmanfm libfm4t64 libfm-gtk3-4t64
+dpkg-deb -x pcmanfm_*.deb ~/.local/prefix
+
+# 3. Point LD_LIBRARY_PATH at the unpacked libraries.
+export LD_LIBRARY_PATH=~/.local/prefix/usr/lib/x86_64-linux-gnu
+```
+
+Every launcher in the bar is installed this way. Note Ubuntu 24.04 renamed many
+library packages with a `t64` suffix (the time_t transition), so `libfm4` is
+now `libfm4t64`.
+
 **Your edit did not take effect** — cargo fingerprints by mtime, and `/mnt/c`
 reaches WSL through 9p, whose timestamps do not always advance enough for cargo
 to notice. It reports `Finished` in under a second and replays the previous

@@ -109,7 +109,7 @@ pub fn clock() -> (String, String) {
 }
 
 /// Expand a leading `~/` against $HOME.
-fn expand(exec: &str) -> String {
+pub fn expand(exec: &str) -> String {
     match exec.strip_prefix("~/") {
         Some(rest) => match std::env::var("HOME") {
             Ok(home) => format!("{home}/{rest}"),

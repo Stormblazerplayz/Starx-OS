@@ -275,7 +275,18 @@ impl Shell {
         let mut cmd = Command::new(exec);
         cmd.args(l.args);
         for (k, v) in l.env {
-            cmd.env(k, v);
+            let v = sys::expand(v);
+            // LD_LIBRARY_PATH must extend, not replace: the compositor sets it
+            // to reach WSL's GPU libraries, and children inherit that.
+            if *k == "LD_LIBRARY_PATH" {
+                let merged = match std::env::var("LD_LIBRARY_PATH") {
+                    Ok(existing) if !existing.is_empty() => format!("{v}:{existing}"),
+                    _ => v,
+                };
+                cmd.env(k, merged);
+            } else {
+                cmd.env(k, v);
+            }
         }
         match cmd.spawn() {
             Ok(_) => println!("[shell] launched {} ({exec})", l.label),

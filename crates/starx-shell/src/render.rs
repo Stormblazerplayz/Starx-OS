@@ -56,9 +56,15 @@ enum Icon {
 
 const WAYLAND_FF: &[(&str, &str)] = &[("MOZ_ENABLE_WAYLAND", "1")];
 // Silences the WSL prompt, and asks Electron for Wayland rather than XWayland.
+/// Programs unpacked into ~/.local/prefix need to find their libraries there.
+const PREFIX_ENV: &[(&str, &str)] = &[("LD_LIBRARY_PATH", "~/.local/prefix/usr/lib/x86_64-linux-gnu")];
+
 const VSCODE_ENV: &[(&str, &str)] = &[
     ("DONT_PROMPT_WSL_INSTALL", "1"),
     ("ELECTRON_OZONE_PLATFORM_HINT", "auto"),
+    // native-keymap links libxkbfile, which is not installed system-wide.
+    // apt-get download + dpkg-deb -x put it here without root; see README.
+    ("LD_LIBRARY_PATH", "~/.local/prefix/usr/lib/x86_64-linux-gnu"),
 ];
 
 pub const LAUNCHERS: &[Launcher] = &[
@@ -77,8 +83,8 @@ pub const LAUNCHERS: &[Launcher] = &[
     },
     Launcher {
         label: "Files",
-        execs: &["nautilus", "thunar", "pcmanfm", "nemo", "dolphin"],
-        args: &[], env: &[],
+        execs: &["~/.local/prefix/usr/bin/pcmanfm", "nautilus", "thunar", "pcmanfm", "nemo"],
+        args: &[], env: PREFIX_ENV,
         icon: Icon::Files, from: 0x8b5cf6, to: 0x6366f1,
     },
     Launcher {
@@ -92,8 +98,8 @@ pub const LAUNCHERS: &[Launcher] = &[
     },
     Launcher {
         label: "Calculator",
-        execs: &["gnome-calculator", "galculator", "kcalc"],
-        args: &[], env: &[],
+        execs: &["~/.local/prefix/usr/bin/galculator", "gnome-calculator", "galculator", "kcalc"],
+        args: &[], env: PREFIX_ENV,
         icon: Icon::Calculator, from: 0xf0abfc, to: 0xd946ef,
     },
 ];
