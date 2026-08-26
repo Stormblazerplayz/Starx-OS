@@ -78,7 +78,8 @@ pub const LAUNCHERS: &[Launcher] = &[
     },
     Launcher {
         label: "Editor",
-        execs: &["gnome-text-editor", "gedit", "mousepad", "kate"],
+        // VS Code ships a tarball too, so it needs no root either.
+        execs: &["~/.local/opt/vscode/bin/code", "gnome-text-editor", "gedit", "mousepad", "kate"],
         args: &[], env: &[],
         icon: Icon::Editor, from: 0xc4b5fd, to: 0xa78bfa,
     },

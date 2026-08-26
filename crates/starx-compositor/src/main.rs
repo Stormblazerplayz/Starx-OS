@@ -114,6 +114,10 @@ const BTN_RIGHT: u32 = 0x111;
 // X11 keysyms — stable values, safer than guessing at constant paths.
 const SYM_RETURN: u32 = 0xff0d;
 const SYM_TAB: u32 = 0xff09;
+const SYM_LEFT: u32 = 0xff51;
+const SYM_UP: u32 = 0xff52;
+const SYM_RIGHT: u32 = 0xff53;
+const SYM_DOWN: u32 = 0xff54;
 /// XK_1 .. XK_5 are contiguous.
 const SYM_1: u32 = 0x0031;
 const SYM_Q: u32 = 0x0071;
@@ -146,10 +150,21 @@ enum Action {
     ToggleMaximize,
     /// Cycle focus to the next window.
     CycleWindows,
+    /// Snap the focused window to a half, or fill / restore it.
+    Snap(Snap),
     /// Ask the shell to run its i-th launcher. The compositor deliberately does
     /// not know the launcher list — the shell owns it — so this is forwarded
     /// rather than duplicated.
     LaunchNth(usize),
+}
+
+/// Where a snap puts the focused window.
+#[derive(Clone, Copy)]
+enum Snap {
+    Left,
+    Right,
+    Fill,
+    Restore,
 }
 
 /// What a Super+drag is doing to the window under the cursor.
@@ -813,7 +828,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("[starx] WAYLAND_DISPLAY={socket}  output {}x{}", mode.size.w, mode.size.h);
     println!(
         "[starx] Super+Return new terminal | Super+Q close | Super+F maximize\n\
-         [starx] Super+1..5 launch | Alt+Tab cycle | Super+drag move, right-drag resize"
+         [starx] Super+1..5 launch | Alt+Tab cycle | Super+arrows snap"
     );
     state.spawn_bar();
     state.spawn_terminal();
@@ -880,6 +895,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 }
                                 SYM_F => {
                                     state.pending.push(Action::ToggleMaximize);
+                                    return FilterResult::Intercept(());
+                                }
+                                SYM_LEFT => {
+                                    state.pending.push(Action::Snap(Snap::Left));
+                                    return FilterResult::Intercept(());
+                                }
+                                SYM_RIGHT => {
+                                    state.pending.push(Action::Snap(Snap::Right));
+                                    return FilterResult::Intercept(());
+                                }
+                                SYM_UP => {
+                                    state.pending.push(Action::Snap(Snap::Fill));
+                                    return FilterResult::Intercept(());
+                                }
+                                SYM_DOWN => {
+                                    state.pending.push(Action::Snap(Snap::Restore));
                                     return FilterResult::Intercept(());
                                 }
                                 sym @ SYM_1..=0x0035 => {
@@ -1028,6 +1059,42 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         if let Some(path) = addr.as_pathname() {
                             let _ = ctl.send_to(format!("launch {i}").as_bytes(), path);
                         }
+                    }
+                }
+                Action::Snap(dir) => {
+                    if let Some(window) = state.focused_window() {
+                        // The usable area excludes whatever the bar reserved, so
+                        // a snapped window stops above it rather than under it.
+                        let zone = layer_map_for_output(&state.output).non_exclusive_zone();
+                        let half = zone.size.w / 2;
+
+                        let (loc, size) = match dir {
+                            Snap::Left => (zone.loc, Some((half, zone.size.h))),
+                            Snap::Right => (
+                                (zone.loc.x + half, zone.loc.y).into(),
+                                Some((zone.size.w - half, zone.size.h)),
+                            ),
+                            Snap::Fill => (zone.loc, Some((zone.size.w, zone.size.h))),
+                            // Restore hands sizing back to the client and leaves
+                            // it where it is; only the size constraint lifts.
+                            Snap::Restore => (
+                                state.space.element_location(&window).unwrap_or(zone.loc),
+                                None,
+                            ),
+                        };
+
+                        if let Some(toplevel) = window.toplevel() {
+                            toplevel.with_pending_state(|st| {
+                                st.size = size.map(|(w, h)| (w, h).into());
+                                if matches!(dir, Snap::Fill) {
+                                    st.states.set(xdg_toplevel::State::Maximized);
+                                } else {
+                                    st.states.unset(xdg_toplevel::State::Maximized);
+                                }
+                            });
+                            toplevel.send_pending_configure();
+                        }
+                        state.space.map_element(window, loc, true);
                     }
                 }
                 Action::ToggleMaximize => {
