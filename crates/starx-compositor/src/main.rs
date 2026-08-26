@@ -786,10 +786,30 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut clients = Vec::new();
     let start = std::time::Instant::now();
 
+    // The loop is not driven by vsync — winit's pump_events returns
+    // immediately — so without a budget it spins as fast as the CPU allows,
+    // sending frame callbacks every pass and telling every client to redraw at
+    // that rate. One display refresh is the correct pace.
+    const FRAME: std::time::Duration = std::time::Duration::from_micros(16_666);
+    // Damage tracking already skips rendering unchanged frames, but the loop
+    // still costs real work every pass: polling events, rebuilding the element
+    // list, walking it for damage, flushing clients. At 60Hz that alone burned
+    // ~13% of a core on a desktop where nothing was moving. So when nothing has
+    // changed for a while, pace down; any damage or input snaps straight back.
+    const IDLE_FRAME: std::time::Duration = std::time::Duration::from_millis(50);
+    const IDLE_AFTER: u32 = 30;
+    let mut idle_frames: u32 = 0;
+    let mut frame_start;
+
     loop {
+        frame_start = std::time::Instant::now();
+        let mut saw_input = false;
         let now = || start.elapsed().as_millis() as u32;
 
-        let status = winit_evt.dispatch_new_events(|event| match event {
+        let status = winit_evt.dispatch_new_events(|event| {
+            // Any event is activity: it snaps the pacing below back to full rate.
+            saw_input = true;
+            match event {
             WinitEvent::Resized { size, .. } => {
                 let mode = Mode { size, refresh: 60_000 };
                 output.change_current_state(Some(mode), None, None, None);
@@ -919,7 +939,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 pointer.frame(&mut state);
             }
 
-            _ => {}
+                _ => {}
+            }
         });
 
         if let PumpStatus::Exit(_) = status {
@@ -969,11 +990,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         state.drain_control();
         state.report_focus();
         state.supervise_bar();
+        let mut presented = false;
         state.space.refresh();
         layer_map_for_output(&output).cleanup();
 
         {
             let output_size = backend.window_size().to_logical(1);
+            // Buffer age tells the damage tracker how stale this buffer is, so
+            // it can repaint only what changed since that buffer was last used.
+            // Passing 0 means "contents unknown", which forces a full redraw
+            // every frame and defeats damage tracking entirely.
+            let age = backend.buffer_age().unwrap_or(0);
             let (renderer, mut framebuffer) = backend.bind()?;
 
             let mut elements: Vec<StarxElement> = state
@@ -1075,10 +1102,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 ));
             }
 
-            damage_tracker.render_output(renderer, &mut framebuffer, 0, &elements, GROUND)?;
+            // Damage drives whether we present at all. An idle desktop with
+            // nothing moving should cost nothing; presenting 60 identical
+            // frames a second is pure waste.
+            let result =
+                damage_tracker.render_output(renderer, &mut framebuffer, age, &elements, GROUND)?;
+            presented = result.damage.is_some();
 
-            // Let every window draw its next frame. Skip this and clients render
-            // once then freeze.
+            // Frame callbacks go out regardless of whether we presented — they
+            // are what drives a client's own animation, and the shell clock
+            // stops ticking without them.
             let t = now();
             for window in state.space.elements() {
                 window.send_frame(&output, std::time::Duration::from_millis(t as u64), None, |_, _| {
@@ -1098,6 +1131,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             display.flush_clients()?;
         }
 
-        backend.submit(None)?;
+        if presented {
+            backend.submit(None)?;
+        }
+
+        idle_frames = if presented || saw_input {
+            0
+        } else {
+            idle_frames.saturating_add(1)
+        };
+
+        // Hold the frame budget. Sleeping the remainder is what keeps an idle
+        // desktop near zero rather than burning a core on unchanged frames.
+        let budget = if idle_frames > IDLE_AFTER { IDLE_FRAME } else { FRAME };
+        if let Some(rest) = budget.checked_sub(frame_start.elapsed()) {
+            std::thread::sleep(rest);
+        }
     }
 }
