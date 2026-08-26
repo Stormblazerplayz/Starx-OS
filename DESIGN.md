@@ -57,6 +57,7 @@ Text is `#ECEEF6` primary, `#A8B0C8` secondary, `#96A2B6` tertiary.
 | `section.gap` | 12px, with a 1px divider centred in it |
 | `shadow.cast` | `0 24px 60px -18px` @ 55% |
 | `shadow.contact` | `0 2px 8px` @ 22% |
+| `ring.focus` | 1.6px `sky` @ 85%, hugging the window edge |
 
 **Edges.** The specular highlight is a vertical gradient *on the border stroke*
 (64 → 22 → 12 alpha, top to bottom), not a separate highlight bar. A straight
@@ -122,9 +123,13 @@ DRM/KMS backend, reading `/sys/class/power_supply` and friends.
 
 ## Still open
 
-- **Rounded window corners.** Needs a custom `RenderElement` drawing through
-  `GlesFrame::render_texture_from_to` with a custom `GlesTexProgram`; there is
-  no element-level shader hook in Smithay.
+- **Rounded window corners.** `GlesRenderer::override_default_tex_program`
+  exists and is the right hook, but it applies to a whole pass, and
+  `damage_tracker.render_output` draws every element in one — so the override
+  would round the wallpaper and shadows too. Doing this properly means
+  splitting rendering into groups (wallpaper, windows, shell) with the override
+  toggled between them, which costs the single-pass damage tracking. Worth
+  doing; not worth doing carelessly.
 - **Backdrop blur.** The M2 wgpu render graph (`renderer.rs`, `shaders.wgsl`)
   is parked out of the module tree, awaiting reintegration as a GLES pass.
 - **Server-side decorations**, so every app gets consistent chrome rather than

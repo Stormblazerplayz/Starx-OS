@@ -38,12 +38,17 @@ fn sd_round_rect(px: f32, py: f32, hw: f32, hh: f32, r: f32) -> f32 {
     outside + qx.max(qy).min(0.0) - r
 }
 
+/// Accent ring drawn just outside a focused window, so the active window is
+/// identifiable on screen and not only in the bar.
+const RING: [f32; 3] = [0.353, 0.647, 0.925]; // sky, matching the bar
+const RING_WIDTH: f32 = 1.6;
+
 /// Shadow for a window of `w` x `h`, as a `PAD`-margined ARGB8888 buffer.
 ///
 /// Returns `(pixels, width, height)` where the dimensions include the padding
 /// on all four sides. Premultiplied alpha: the colour is black, so the RGB
 /// channels are zero and only alpha carries the shape.
-pub fn generate(w: i32, h: i32) -> (Vec<u8>, i32, i32) {
+pub fn generate(w: i32, h: i32, focused: bool) -> (Vec<u8>, i32, i32) {
     let tw = w + PAD * 2;
     let th = h + PAD * 2;
     let (hw, hh) = (w as f32 * 0.5, h as f32 * 0.5);
@@ -70,10 +75,30 @@ pub fn generate(w: i32, h: i32) -> (Vec<u8>, i32, i32) {
             let inside = 1.0 - smoothstep(-1.0, 1.0, sd_round_rect(px, py, hw, hh, RADIUS));
             a *= 1.0 - inside;
 
-            let a8 = (a.clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
-            buf.push(0); // B
-            buf.push(0); // G
-            buf.push(0); // R
+            // Premultiplied: shadow is black, so colour stays zero unless the
+            // ring contributes.
+            let mut rgb = [0.0_f32; 3];
+            let mut alpha = a.clamp(0.0, 1.0);
+
+            if focused {
+                let d_edge = sd_round_rect(px, py, hw, hh, RADIUS);
+                // A band hugging the window boundary. Its inner half is hidden
+                // behind the opaque window; the outer half reads as the ring.
+                let ring = 1.0 - smoothstep(0.0, RING_WIDTH, (d_edge - RING_WIDTH * 0.5).abs());
+                if ring > 0.002 {
+                    let ra = ring * 0.85;
+                    for i in 0..3 {
+                        rgb[i] = rgb[i] * (1.0 - ra) + RING[i] * ra;
+                    }
+                    alpha = alpha * (1.0 - ra) + ra;
+                }
+            }
+
+            let a8 = (alpha * 255.0 + 0.5) as u8;
+            let to8 = |c: f32| (c.clamp(0.0, 1.0) * alpha * 255.0 + 0.5) as u8;
+            buf.push(to8(rgb[2])); // B
+            buf.push(to8(rgb[1])); // G
+            buf.push(to8(rgb[0])); // R
             buf.push(a8);
         }
     }

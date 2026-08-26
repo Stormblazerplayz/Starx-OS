@@ -124,12 +124,17 @@ struct Published {
     title: std::cell::RefCell<String>,
 }
 
-/// Stable render-element id for a window's shadow.
+/// Stable render-element ids for a window's shadow: unfocused, then focused.
 ///
-/// Lives in the window's UserDataMap so it survives across frames — a fresh Id
-/// each frame would make the damage tracker treat the shadow as new and redraw
-/// the whole output every time.
-struct ShadowId(Id);
+/// They live in the window's UserDataMap so they survive across frames — a
+/// fresh Id each frame would make the damage tracker treat the shadow as new
+/// and redraw the whole output every time.
+///
+/// Two of them, because the focused shadow carries an accent ring and so is a
+/// different texture. Reusing one Id would leave the tracker seeing an
+/// unchanged element and skipping the repaint, so the ring would not appear
+/// until something else forced damage.
+struct ShadowId(Id, Id);
 
 /// Deferred so shortcut handling doesn't have to borrow state twice.
 enum Action {
@@ -766,7 +771,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // Shadows are identical for identical window sizes, and windows rarely
     // resize, so generate on miss and keep them.
-    let mut shadow_cache: HashMap<(i32, i32), GlesTexture> = HashMap::new();
+    let mut shadow_cache: HashMap<(i32, i32, bool), GlesTexture> = HashMap::new();
 
     let mut damage_tracker = OutputDamageTracker::from_output(&output);
 
@@ -978,17 +983,23 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .unwrap_or_default();
 
             // Below the windows, above the wallpaper.
+            let focus_surface = state.seat.get_keyboard().and_then(|k| k.current_focus());
             for window in state.space.elements() {
                 let Some(loc) = state.space.element_location(window) else { continue };
                 let geo = window.geometry().size;
                 if geo.w <= 0 || geo.h <= 0 {
                     continue;
                 }
+                let focused = window
+                    .wl_surface()
+                    .zip(focus_surface.as_ref())
+                    .map(|(s, f)| *s == *f)
+                    .unwrap_or(false);
 
-                let tex = match shadow_cache.get(&(geo.w, geo.h)) {
+                let tex = match shadow_cache.get(&(geo.w, geo.h, focused)) {
                     Some(t) => t.clone(),
                     None => {
-                        let (buf, tw, th) = shadow::generate(geo.w, geo.h);
+                        let (buf, tw, th) = shadow::generate(geo.w, geo.h, focused);
                         match renderer.import_memory(
                             &buf,
                             Fourcc::Argb8888,
@@ -996,7 +1007,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             false,
                         ) {
                             Ok(t) => {
-                                shadow_cache.insert((geo.w, geo.h), t.clone());
+                                shadow_cache.insert((geo.w, geo.h, focused), t.clone());
                                 t
                             }
                             Err(e) => {
@@ -1007,11 +1018,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                 };
 
-                let id = window
+                let ids = window
                     .user_data()
-                    .get_or_insert(|| ShadowId(Id::new()))
-                    .0
-                    .clone();
+                    .get_or_insert(|| ShadowId(Id::new(), Id::new()));
+                let id = if focused { ids.1.clone() } else { ids.0.clone() };
 
                 elements.push(StarxElement::Wallpaper(
                     TextureRenderElement::from_static_texture(
