@@ -1,0 +1,9 @@
+# Everything here is built and run under WSL/Linux. CRLF in a shell script
+# produces "bad interpreter: No such file or directory", so keep LF in both
+# the repository and the working tree.
+* text=auto eol=lf
+*.sh   text eol=lf
+*.rs   text eol=lf
+*.wgsl text eol=lf
+*.toml text eol=lf
+*.md   text eol=lf
