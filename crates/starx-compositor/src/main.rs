@@ -1035,7 +1035,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         state.drain_control();
         state.report_focus();
         state.supervise_bar();
-        let mut presented = false;
+        let presented;
         state.space.refresh();
         layer_map_for_output(&output).cleanup();
 

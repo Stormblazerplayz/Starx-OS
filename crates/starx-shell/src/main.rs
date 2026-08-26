@@ -81,6 +81,10 @@ struct Shell {
     ctl: Option<UnixDatagram>,
     /// Identifier of the focused window, as reported by the compositor.
     focused: String,
+    /// Identifiers of the windows as last drawn, in chip order. Recorded rather
+    /// than re-derived so a click always addresses the chip that was actually
+    /// rendered — deriving it twice invites the two filters to drift.
+    win_ids: Vec<String>,
     layer: LayerSurface,
     pointer: Option<wl_pointer::WlPointer>,
 
@@ -157,6 +161,7 @@ fn main() {
         toplevels: ForeignToplevelList::new(&globals, &qh),
         ctl: connect_ctl(),
         focused: String::new(),
+        win_ids: Vec::new(),
         layer,
         pointer: None,
         text,
@@ -273,17 +278,9 @@ impl Shell {
         }
     }
 
-    /// Ask the compositor to raise the i-th listed window.
+    /// Ask the compositor to raise the i-th chip's window.
     fn focus_window(&mut self, i: usize) {
-        let Some(id) = self
-            .toplevels
-            .toplevels()
-            .iter()
-            .filter_map(|t| self.toplevels.info(t))
-            .filter(|i| !i.title.is_empty() || !i.app_id.is_empty())
-            .nth(i)
-            .map(|info| info.identifier)
-        else {
+        let Some(id) = self.win_ids.get(i).cloned() else {
             return;
         };
         match self.ctl.as_ref() {
@@ -352,6 +349,7 @@ impl Shell {
             .filter(|w| !w.title.is_empty())
             .collect();
 
+        self.win_ids = wins.iter().map(|w| w.id.clone()).collect();
         let layout = Layout::compute(&self.text, &self.stats, &clock, &date, &wins);
         self.hover = self.cursor.and_then(|(x, y)| layout.hit(x, y));
 

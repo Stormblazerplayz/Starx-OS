@@ -109,4 +109,16 @@ sed -i 's/\r$//' scripts/*.sh && chmod +x scripts/*.sh
 
 **Build fails on a missing package** — rerun `./scripts/setup.sh`.
 
+**Your edit did not take effect** — cargo fingerprints by mtime, and `/mnt/c`
+reaches WSL through 9p, whose timestamps do not always advance enough for cargo
+to notice. It reports `Finished` in under a second and replays the previous
+build's warnings. Force it:
+
+```sh
+rm -rf ~/.cache/starx/target/release/.fingerprint/starx-*
+```
+
+Suspect this whenever a build is suspiciously fast or a change appears to do
+nothing.
+
 **QEMU window never appears** — that's expected, it's text-only in your terminal.
