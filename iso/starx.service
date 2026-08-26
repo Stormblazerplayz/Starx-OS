@@ -1,0 +1,39 @@
+# Start the Starx desktop on the first virtual terminal.
+#
+# The compositor needs three things from the system to drive real hardware:
+# a seat (so logind grants it the input devices), DRM master on a card, and a
+# TTY it owns. Binding to tty1 and taking the seat is how a Wayland compositor
+# normally gets all three.
+
+[Unit]
+Description=Starx desktop
+After=systemd-user-sessions.service systemd-logind.service seatd.service
+Wants=seatd.service
+Conflicts=getty@tty1.service
+After=getty@tty1.service
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/starx-compositor
+
+# Own tty1 outright: without this the kernel keeps drawing the console over
+# whatever the compositor renders.
+TTYPath=/dev/tty1
+StandardInput=tty
+StandardOutput=journal
+StandardError=journal
+TTYReset=yes
+TTYVHangup=yes
+TTYVTDisallocate=yes
+UtmpIdentifier=tty1
+PAMName=login
+User=root
+
+# A crashed compositor should bring the desktop back rather than leave a black
+# screen, but not spin if it fails at startup.
+Restart=on-failure
+RestartSec=2
+StartLimitBurst=5
+
+[Install]
+WantedBy=multi-user.target

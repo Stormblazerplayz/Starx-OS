@@ -8,6 +8,7 @@ use tiny_skia::{
     SpreadMode, Stroke, Transform,
 };
 
+use crate::apps::App;
 use crate::sys::Stats;
 use crate::text::Text;
 
@@ -26,6 +27,8 @@ const CHIP_RADIUS: f32 = 9.0;
 /// What the cursor is over.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Target {
+    /// The Starx button, which opens the application menu.
+    Menu,
     Launch(usize),
     Window(usize),
 }
@@ -115,6 +118,7 @@ pub struct WinEntry {
 /// Computed positions for one frame's contents.
 pub struct Layout {
     pub width: f32,
+    menu_btn: Rect,
     pub tiles: Vec<Rect>,
     pub windows: Vec<Rect>,
     div_x: Vec<f32>,
@@ -147,6 +151,10 @@ impl Layout {
         let tile_y = (H - TILE) * 0.5;
         let chip_y = (H - CHIP_H) * 0.5;
         let mut div_x = Vec::new();
+
+        let menu_btn = Rect::from_xywh(x, tile_y, TILE, TILE).unwrap();
+        x += TILE + TILE_GAP + 4.0;
+        div_x.push(x - (TILE_GAP + 4.0) * 0.5);
 
         let mut tiles = Vec::with_capacity(LAUNCHERS.len());
         for _ in LAUNCHERS {
@@ -187,7 +195,7 @@ impl Layout {
         let clock_chip = Rect::from_xywh(x, chip_y, cw.max(dw) + 22.0, CHIP_H).unwrap();
         x += clock_chip.width() + PAD;
 
-        Self { width: x, tiles, windows, div_x, cpu_chip, mem_chip, clock_chip }
+        Self { width: x, menu_btn, tiles, windows, div_x, cpu_chip, mem_chip, clock_chip }
     }
 
     /// What sits at this point, if anything.
@@ -198,6 +206,9 @@ impl Layout {
                 && y as f32 >= r.top()
                 && y as f32 <= r.bottom()
         };
+        if inside(&self.menu_btn) {
+            return Some(Target::Menu);
+        }
         if let Some(i) = self.tiles.iter().position(inside) {
             return Some(Target::Launch(i));
         }
@@ -403,6 +414,32 @@ pub fn draw(
         }
     }
 
+    // The Starx button. Its mark is four rounded squares — a nod to the
+    // wallpaper's capsules rather than an icon borrowed from anywhere.
+    {
+        let r = layout.menu_btn;
+        let lifted = if hover == Some(Target::Menu) {
+            Rect::from_xywh(r.left(), r.top() - 1.5, r.width(), r.height()).unwrap_or(r)
+        } else {
+            r
+        };
+        if let Some(p) = round_rect(lifted, TILE_RADIUS) {
+            fill(pm, &p, &gradient(lifted, 0x8b5cf6, 0x22d3ee));
+        }
+        let (cx, cy) = (
+            lifted.left() + lifted.width() * 0.5,
+            lifted.top() + lifted.height() * 0.5,
+        );
+        let ink = solid(Color::from_rgba8(12, 13, 20, 235));
+        for (dx, dy) in [(-4.0_f32, -4.0_f32), (4.0, -4.0), (-4.0, 4.0), (4.0, 4.0)] {
+            if let Some(q) = Rect::from_xywh(cx + dx - 3.4, cy + dy - 3.4, 6.8, 6.8)
+                .and_then(|q| round_rect(q, 2.0))
+            {
+                fill(pm, &q, &ink);
+            }
+        }
+    }
+
     // Launchers. A program that is not installed gets a flat grey tile rather
     // than its gradient, so the bar never offers an action it cannot perform.
     for (i, (l, r)) in LAUNCHERS.iter().zip(&layout.tiles).enumerate() {
@@ -515,4 +552,148 @@ pub fn draw(
         false,
         Color::from_rgba8(150, 158, 182, 255),
     );
+}
+
+// ------------------------------------------------------------------- menu
+
+pub const MENU_W: f32 = 360.0;
+pub const MENU_H: f32 = 440.0;
+const MENU_PAD: f32 = 10.0;
+const SEARCH_H: f32 = 38.0;
+const ROW_H: f32 = 34.0;
+
+/// How many result rows fit.
+pub fn menu_rows() -> usize {
+    ((MENU_H - MENU_PAD * 3.0 - SEARCH_H) / ROW_H) as usize
+}
+
+/// Which result row is at this point, in menu-local coordinates.
+pub fn menu_hit(x: f64, y: f64) -> Option<usize> {
+    let top = MENU_PAD * 2.0 + SEARCH_H;
+    if (x as f32) < MENU_PAD || x as f32 > MENU_W - MENU_PAD || (y as f32) < top {
+        return None;
+    }
+    let idx = ((y as f32 - top) / ROW_H) as usize;
+    (idx < menu_rows()).then_some(idx)
+}
+
+/// Draw the application menu.
+///
+/// `sel` is the keyboard selection and `scroll` the index of the first visible
+/// row, so a long list stays navigable without a scrollbar.
+pub fn draw_menu(
+    pm: &mut Pixmap,
+    text: &mut Text,
+    apps: &[&App],
+    query: &str,
+    sel: usize,
+    scroll: usize,
+    hover: Option<usize>,
+) {
+    pm.fill(Color::TRANSPARENT);
+    let panel = Rect::from_xywh(0.0, 0.0, MENU_W, MENU_H).unwrap();
+
+    if let Some(p) = round_rect(panel, 16.0) {
+        fill(pm, &p, &solid(Color::from_rgba8(18, 19, 28, 240)));
+        let mut edge = Paint::default();
+        edge.anti_alias = true;
+        if let Some(sh) = LinearGradient::new(
+            Point::from_xy(0.0, 0.0),
+            Point::from_xy(0.0, MENU_H),
+            vec![
+                GradientStop::new(0.0, Color::from_rgba8(255, 255, 255, 60)),
+                GradientStop::new(1.0, Color::from_rgba8(255, 255, 255, 12)),
+            ],
+            SpreadMode::Pad,
+            Transform::identity(),
+        ) {
+            edge.shader = sh;
+        }
+        pm.stroke_path(
+            &p,
+            &edge,
+            &Stroke { width: 1.2, ..Default::default() },
+            Transform::identity(),
+            None,
+        );
+    }
+
+    // Search field.
+    let search = Rect::from_xywh(MENU_PAD, MENU_PAD, MENU_W - MENU_PAD * 2.0, SEARCH_H).unwrap();
+    if let Some(p) = round_rect(search, 10.0) {
+        fill(pm, &p, &solid(Color::from_rgba8(255, 255, 255, 18)));
+    }
+    let (shown, colour) = if query.is_empty() {
+        ("Search applications".to_string(), Color::from_rgba8(130, 138, 162, 255))
+    } else {
+        (query.to_string(), Color::from_rgba8(236, 240, 250, 255))
+    };
+    text.draw(&mut pm.as_mut(), &shown, search.left() + 12.0, search.top() + 25.0, 13.0, false, colour);
+    if !query.is_empty() {
+        // Caret, so the field reads as focused.
+        let w = text.width(query, 13.0, false);
+        if let Some(c) = Rect::from_xywh(search.left() + 13.0 + w, search.top() + 10.0, 1.6, 18.0)
+            .and_then(|r| round_rect(r, 0.8))
+        {
+            fill(pm, &c, &solid(Color::from_rgba8(96, 165, 250, 255)));
+        }
+    }
+
+    // Results.
+    let top = MENU_PAD * 2.0 + SEARCH_H;
+    let visible = menu_rows();
+    if apps.is_empty() {
+        text.draw(
+            &mut pm.as_mut(),
+            "No matches",
+            MENU_PAD + 12.0,
+            top + 24.0,
+            13.0,
+            false,
+            Color::from_rgba8(130, 138, 162, 255),
+        );
+        return;
+    }
+
+    for row in 0..visible {
+        let Some(app) = apps.get(scroll + row) else { break };
+        let r = Rect::from_xywh(MENU_PAD, top + row as f32 * ROW_H, MENU_W - MENU_PAD * 2.0, ROW_H - 2.0)
+            .unwrap();
+
+        let selected = scroll + row == sel;
+        let hovered = hover == Some(row);
+        if selected || hovered {
+            let a = if selected { 70 } else { 30 };
+            if let Some(p) = round_rect(r, 8.0) {
+                fill(pm, &p, &solid(Color::from_rgba8(96, 165, 250, a)));
+            }
+        }
+
+        // A small accent dot stands in for an icon; .desktop icon themes are a
+        // whole lookup system and not worth pulling in for this.
+        if let Some(d) = Rect::from_xywh(r.left() + 11.0, r.top() + ROW_H * 0.5 - 4.0, 7.0, 7.0)
+            .and_then(|q| round_rect(q, 3.5))
+        {
+            let c = if selected {
+                Color::from_rgba8(147, 197, 253, 255)
+            } else {
+                Color::from_rgba8(110, 118, 145, 255)
+            };
+            fill(pm, &d, &solid(c));
+        }
+
+        text.draw(
+            &mut pm.as_mut(),
+            &app.name,
+            r.left() + 28.0,
+            r.top() + 22.0,
+            13.0,
+            selected,
+            if selected {
+                Color::from_rgba8(240, 244, 252, 255)
+            } else {
+                Color::from_rgba8(198, 205, 224, 255)
+            },
+        );
+    }
 }

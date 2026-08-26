@@ -20,6 +20,7 @@ use smithay_client_toolkit::{
     registry::{ProvidesRegistryState, RegistryState},
     registry_handlers,
     seat::{
+        keyboard::{KeyEvent, KeyboardHandler, Keysym, Modifiers, RawModifiers},
         pointer::{PointerEvent, PointerEventKind, PointerHandler},
         Capability, SeatHandler, SeatState,
     },
@@ -35,14 +36,16 @@ use smithay_client_toolkit::{
 use tiny_skia::Pixmap;
 use wayland_client::{
     globals::registry_queue_init,
-    protocol::{wl_output, wl_pointer, wl_seat, wl_shm, wl_surface},
+    protocol::{wl_keyboard, wl_output, wl_pointer, wl_seat, wl_shm, wl_surface},
     Connection, QueueHandle,
 };
 
+mod apps;
 mod render;
 mod sys;
 mod text;
 
+use apps::App;
 use render::{Layout, Target, WinEntry, LAUNCHERS};
 use sys::Stats;
 use text::Text;
@@ -77,6 +80,8 @@ struct Shell {
     output_state: OutputState,
     shm: Shm,
     pool: SlotPool,
+    compositor: CompositorState,
+    layer_shell: LayerShell,
     toplevels: ForeignToplevelList,
     ctl: Option<UnixDatagram>,
     /// Identifier of the focused window, as reported by the compositor.
@@ -87,6 +92,17 @@ struct Shell {
     win_ids: Vec<String>,
     layer: LayerSurface,
     pointer: Option<wl_pointer::WlPointer>,
+    keyboard: Option<wl_keyboard::WlKeyboard>,
+
+    /// The application menu, present only while open. Destroying the surface
+    /// is how it closes — a hidden layer surface would still reserve input.
+    menu: Option<LayerSurface>,
+    menu_ready: bool,
+    apps: Vec<App>,
+    query: String,
+    sel: usize,
+    scroll: usize,
+    menu_cursor: Option<(f64, f64)>,
 
     text: Text,
     stats: Stats,
@@ -111,6 +127,17 @@ fn main() {
     // ever visible inside a running compositor, so this is the only way to
     // inspect its output directly - including from CI or a headless shell.
     let args: Vec<String> = std::env::args().collect();
+    if args.iter().any(|a| a == "--snapshot-menu") {
+        snapshot_menu(
+            args.iter()
+                .position(|a| a == "--snapshot-menu")
+                .and_then(|i| args.get(i + 1))
+                .cloned()
+                .unwrap_or_else(|| "menu.png".into())
+                .as_str(),
+        );
+        return;
+    }
     if let Some(i) = args.iter().position(|a| a == "--snapshot") {
         let path = args.get(i + 1).cloned().unwrap_or_else(|| "bar.png".into());
         snapshot(&path);
@@ -158,12 +185,22 @@ fn main() {
         output_state: OutputState::new(&globals, &qh),
         shm,
         pool,
+        compositor,
+        layer_shell,
         toplevels: ForeignToplevelList::new(&globals, &qh),
         ctl: connect_ctl(),
         focused: String::new(),
         win_ids: Vec::new(),
         layer,
         pointer: None,
+        keyboard: None,
+        menu: None,
+        menu_ready: false,
+        apps: apps::scan(),
+        query: String::new(),
+        sel: 0,
+        scroll: 0,
+        menu_cursor: None,
         text,
         stats: Stats::new(),
         resolved: LAUNCHERS.iter().map(|l| sys::resolve(l.execs)).collect(),
@@ -192,6 +229,31 @@ fn main() {
     loop {
         if queue.blocking_dispatch(&mut shell).is_err() || shell.exit {
             break;
+        }
+    }
+}
+
+/// Render the application menu to a PNG, with a sample query typed in.
+fn snapshot_menu(path: &str) {
+    let Some(mut text) = Text::new() else {
+        eprintln!("[shell] no usable font");
+        std::process::exit(1);
+    };
+    let apps = apps::scan();
+    let query = "";
+    let hits = apps::filter(&apps, query);
+
+    let mut pm = Pixmap::new(render::MENU_W as u32, render::MENU_H as u32).expect("pixmap");
+    // Composited over the wallpaper charcoal: the menu is translucent, so its
+    // contrast cannot be judged against transparency.
+    pm.fill(tiny_skia::Color::from_rgba8(30, 31, 41, 255));
+    render::draw_menu(&mut pm, &mut text, &hits, query, 0, 0, None);
+
+    match pm.save_png(path) {
+        Ok(()) => println!("[shell] wrote {path} ({} apps)", hits.len()),
+        Err(e) => {
+            eprintln!("[shell] could not write {path}: {e}");
+            std::process::exit(1);
         }
     }
 }
@@ -346,6 +408,115 @@ impl Shell {
         self.resolved.iter().map(|r| r.is_some()).collect()
     }
 
+    /// Open or close the application menu.
+    fn toggle_menu(&mut self, qh: &QueueHandle<Self>) {
+        if self.menu.take().is_some() {
+            // Dropping the LayerSurface destroys it; nothing else to undo.
+            self.menu_ready = false;
+            self.query.clear();
+            self.sel = 0;
+            self.scroll = 0;
+            self.menu_cursor = None;
+            return;
+        }
+
+        // Rescan on open: something may have been installed since startup.
+        self.apps = apps::scan();
+        self.query.clear();
+        self.sel = 0;
+        self.scroll = 0;
+
+        let surface = self.compositor.create_surface(qh);
+        let menu = self.layer_shell.create_layer_surface(
+            qh,
+            surface,
+            Layer::Overlay,
+            Some("starx-menu"),
+            None,
+        );
+        menu.set_anchor(Anchor::BOTTOM | Anchor::LEFT);
+        // Sits just above the bar, aligned to its left edge.
+        menu.set_margin(0, 0, (render::H as i32) + MARGIN * 2, MARGIN);
+        menu.set_size(render::MENU_W as u32, render::MENU_H as u32);
+        // Exclusive so typing goes to the search field rather than a window.
+        menu.set_keyboard_interactivity(KeyboardInteractivity::Exclusive);
+        // Not an exclusive zone: a menu overlays, it does not reserve space.
+        menu.set_exclusive_zone(0);
+        menu.commit();
+        self.menu = Some(menu);
+    }
+
+    fn launch_selected(&mut self, qh: &QueueHandle<Self>) {
+        let hits = apps::filter(&self.apps, &self.query);
+        let Some(app) = hits.get(self.sel).copied().cloned() else { return };
+
+        let mut cmd = if app.terminal {
+            // Terminal apps need an emulator to live in.
+            let mut c = Command::new("foot");
+            c.arg("-e");
+            for a in &app.argv {
+                c.arg(a);
+            }
+            c
+        } else {
+            let mut c = Command::new(&app.argv[0]);
+            c.args(&app.argv[1..]);
+            c
+        };
+        match cmd.spawn() {
+            Ok(_) => println!("[shell] launched {}", app.name),
+            Err(e) => eprintln!("[shell] {} failed: {e}", app.name),
+        }
+        self.toggle_menu(qh);
+    }
+
+    /// Keep the selected row on screen.
+    fn scroll_to_sel(&mut self) {
+        let rows = render::menu_rows();
+        if self.sel < self.scroll {
+            self.scroll = self.sel;
+        } else if self.sel >= self.scroll + rows {
+            self.scroll = self.sel + 1 - rows;
+        }
+    }
+
+    fn draw_menu(&mut self, qh: &QueueHandle<Self>) {
+        let Some(menu) = self.menu.as_ref() else { return };
+        if !self.menu_ready {
+            return;
+        }
+        let (w, h) = (render::MENU_W as u32, render::MENU_H as u32);
+        let Ok((buffer, canvas)) =
+            self.pool
+                .create_buffer(w as i32, h as i32, w as i32 * 4, wl_shm::Format::Argb8888)
+        else {
+            return;
+        };
+
+        let hits = apps::filter(&self.apps, &self.query);
+        let hover = self
+            .menu_cursor
+            .and_then(|(x, y)| render::menu_hit(x, y))
+            .filter(|row| self.scroll + row < hits.len());
+
+        let mut pm = Pixmap::new(w, h).expect("pixmap");
+        render::draw_menu(&mut pm, &mut self.text, &hits, &self.query, self.sel, self.scroll, hover);
+
+        for (dst, src) in canvas.chunks_exact_mut(4).zip(pm.data().chunks_exact(4)) {
+            dst[0] = src[2];
+            dst[1] = src[1];
+            dst[2] = src[0];
+            dst[3] = src[3];
+        }
+
+        let surface = menu.wl_surface();
+        surface.damage_buffer(0, 0, w as i32, h as i32);
+        if buffer.attach_to(surface).is_ok() {
+            menu.commit();
+        }
+        let _ = qh;
+    }
+
     fn draw(&mut self, qh: &QueueHandle<Self>) {
         // Stats are polled, not pushed; once a second is plenty.
         if self.last_stats.elapsed().as_millis() >= 1000 {
@@ -474,10 +645,14 @@ impl CompositorHandler for Shell {
         &mut self,
         _c: &Connection,
         qh: &QueueHandle<Self>,
-        _s: &wl_surface::WlSurface,
+        s: &wl_surface::WlSurface,
         _time: u32,
     ) {
-        self.draw(qh);
+        // Only the bar drives itself off frame callbacks; the menu repaints on
+        // input.
+        if s == self.layer.wl_surface() {
+            self.draw(qh);
+        }
     }
 
     fn surface_enter(
@@ -508,10 +683,15 @@ impl LayerShellHandler for Shell {
         &mut self,
         _c: &Connection,
         qh: &QueueHandle<Self>,
-        _l: &LayerSurface,
+        layer: &LayerSurface,
         configure: LayerSurfaceConfigure,
         _serial: u32,
     ) {
+        if self.menu.as_ref().is_some_and(|m| m.wl_surface() == layer.wl_surface()) {
+            self.menu_ready = true;
+            self.draw_menu(qh);
+            return;
+        }
         if configure.new_size.0 > 0 {
             self.width = configure.new_size.0;
         }
@@ -536,7 +716,23 @@ impl PointerHandler for Shell {
         events: &[PointerEvent],
     ) {
         let mut clicked = None;
+        let mut menu_click = None;
         for e in events {
+            // The menu is a separate surface with its own coordinate space.
+            if self.menu.as_ref().is_some_and(|m| &e.surface == m.wl_surface()) {
+                match e.kind {
+                    PointerEventKind::Enter { .. } | PointerEventKind::Motion { .. } => {
+                        self.menu_cursor = Some(e.position);
+                    }
+                    PointerEventKind::Leave { .. } => self.menu_cursor = None,
+                    PointerEventKind::Release { button, .. } if button == 0x110 => {
+                        self.menu_cursor = Some(e.position);
+                        menu_click = render::menu_hit(e.position.0, e.position.1);
+                    }
+                    _ => {}
+                }
+                continue;
+            }
             if &e.surface != self.layer.wl_surface() {
                 continue;
             }
@@ -557,13 +753,22 @@ impl PointerHandler for Shell {
             }
         }
         match clicked {
+            Some(Target::Menu) => self.toggle_menu(qh),
             Some(Target::Launch(i)) => self.spawn(i),
             // ext-foreign-toplevel-list is read-only: it can name a window but
             // not raise one. Focusing from here needs an activation protocol.
             Some(Target::Window(i)) => self.focus_window(i),
             None => {}
         }
+        if let Some(row) = menu_click {
+            self.sel = self.scroll + row;
+            self.launch_selected(qh);
+            self.draw(qh);
+            return;
+        }
+
         // Hover changed the frame's contents, so repaint.
+        self.draw_menu(qh);
         self.draw(qh);
     }
 }
@@ -588,6 +793,12 @@ impl SeatHandler for Shell {
                 Err(e) => eprintln!("[shell] no pointer: {e}"),
             }
         }
+        if capability == Capability::Keyboard && self.keyboard.is_none() {
+            match self.seat_state.get_keyboard(qh, &seat, None) {
+                Ok(k) => self.keyboard = Some(k),
+                Err(e) => eprintln!("[shell] no keyboard: {e}"),
+            }
+        }
     }
 
     fn remove_capability(
@@ -602,6 +813,11 @@ impl SeatHandler for Shell {
                 p.release();
             }
         }
+        if capability == Capability::Keyboard {
+            if let Some(k) = self.keyboard.take() {
+                k.release();
+            }
+        }
     }
 
     fn remove_seat(&mut self, _c: &Connection, _qh: &QueueHandle<Self>, _s: wl_seat::WlSeat) {}
@@ -614,6 +830,119 @@ impl OutputHandler for Shell {
     fn new_output(&mut self, _c: &Connection, _qh: &QueueHandle<Self>, _o: wl_output::WlOutput) {}
     fn update_output(&mut self, _c: &Connection, _qh: &QueueHandle<Self>, _o: wl_output::WlOutput) {}
     fn output_destroyed(&mut self, _c: &Connection, _qh: &QueueHandle<Self>, _o: wl_output::WlOutput) {}
+}
+
+impl KeyboardHandler for Shell {
+    fn enter(
+        &mut self,
+        _c: &Connection,
+        _qh: &QueueHandle<Self>,
+        _kb: &wl_keyboard::WlKeyboard,
+        _s: &wl_surface::WlSurface,
+        _serial: u32,
+        _raw: &[u32],
+        _keysyms: &[Keysym],
+    ) {
+    }
+
+    fn leave(
+        &mut self,
+        _c: &Connection,
+        _qh: &QueueHandle<Self>,
+        _kb: &wl_keyboard::WlKeyboard,
+        _s: &wl_surface::WlSurface,
+        _serial: u32,
+    ) {
+    }
+
+    fn press_key(
+        &mut self,
+        _c: &Connection,
+        qh: &QueueHandle<Self>,
+        _kb: &wl_keyboard::WlKeyboard,
+        _serial: u32,
+        event: KeyEvent,
+    ) {
+        if self.menu.is_none() {
+            return;
+        }
+        let hits_len = apps::filter(&self.apps, &self.query).len();
+
+        match event.keysym {
+            Keysym::Escape => {
+                self.toggle_menu(qh);
+                self.draw(qh);
+                return;
+            }
+            Keysym::Return | Keysym::KP_Enter => {
+                self.launch_selected(qh);
+                self.draw(qh);
+                return;
+            }
+            Keysym::BackSpace => {
+                self.query.pop();
+                self.sel = 0;
+                self.scroll = 0;
+            }
+            Keysym::Down => {
+                if hits_len > 0 {
+                    self.sel = (self.sel + 1).min(hits_len - 1);
+                    self.scroll_to_sel();
+                }
+            }
+            Keysym::Up => {
+                self.sel = self.sel.saturating_sub(1);
+                self.scroll_to_sel();
+            }
+            _ => {
+                // Only characters that actually type something; modifiers and
+                // function keys produce no utf8 and must not corrupt the query.
+                if let Some(t) = event.utf8.as_deref() {
+                    if !t.is_empty() && !t.chars().any(|c| c.is_control()) {
+                        self.query.push_str(t);
+                        self.sel = 0;
+                        self.scroll = 0;
+                    }
+                }
+            }
+        }
+        self.draw_menu(qh);
+    }
+
+    fn release_key(
+        &mut self,
+        _c: &Connection,
+        _qh: &QueueHandle<Self>,
+        _kb: &wl_keyboard::WlKeyboard,
+        _serial: u32,
+        _event: KeyEvent,
+    ) {
+    }
+
+    fn update_modifiers(
+        &mut self,
+        _c: &Connection,
+        _qh: &QueueHandle<Self>,
+        _kb: &wl_keyboard::WlKeyboard,
+        _serial: u32,
+        _mods: Modifiers,
+        _raw: RawModifiers,
+        _layout: u32,
+    ) {
+    }
+
+    /// Held keys repeat, which is what makes backspace usable in the search
+    /// field; route them exactly like a fresh press.
+    fn repeat_key(
+        &mut self,
+        c: &Connection,
+        qh: &QueueHandle<Self>,
+        kb: &wl_keyboard::WlKeyboard,
+        serial: u32,
+        event: KeyEvent,
+    ) {
+        self.press_key(c, qh, kb, serial, event);
+    }
 }
 
 impl ForeignToplevelListHandler for Shell {
