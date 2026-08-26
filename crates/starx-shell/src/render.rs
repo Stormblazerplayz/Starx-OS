@@ -55,6 +55,11 @@ enum Icon {
 }
 
 const WAYLAND_FF: &[(&str, &str)] = &[("MOZ_ENABLE_WAYLAND", "1")];
+// Silences the WSL prompt, and asks Electron for Wayland rather than XWayland.
+const VSCODE_ENV: &[(&str, &str)] = &[
+    ("DONT_PROMPT_WSL_INSTALL", "1"),
+    ("ELECTRON_OZONE_PLATFORM_HINT", "auto"),
+];
 
 pub const LAUNCHERS: &[Launcher] = &[
     Launcher {
@@ -78,9 +83,11 @@ pub const LAUNCHERS: &[Launcher] = &[
     },
     Launcher {
         label: "Editor",
-        // VS Code ships a tarball too, so it needs no root either.
-        execs: &["~/.local/opt/vscode/bin/code", "gnome-text-editor", "gedit", "mousepad", "kate"],
-        args: &[], env: &[],
+        // VS Code ships a tarball too, so it needs no root either. Point at the
+        // Electron binary, not bin/code: that wrapper detects WSL and asks an
+        // interactive question, which would hang a launcher with no terminal.
+        execs: &["~/.local/opt/vscode/code", "gnome-text-editor", "gedit", "mousepad", "kate"],
+        args: &[], env: VSCODE_ENV,
         icon: Icon::Editor, from: 0xc4b5fd, to: 0xa78bfa,
     },
     Launcher {
