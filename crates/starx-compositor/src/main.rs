@@ -113,6 +113,9 @@ const BTN_RIGHT: u32 = 0x111;
 
 // X11 keysyms — stable values, safer than guessing at constant paths.
 const SYM_RETURN: u32 = 0xff0d;
+const SYM_TAB: u32 = 0xff09;
+/// XK_1 .. XK_5 are contiguous.
+const SYM_1: u32 = 0x0031;
 const SYM_Q: u32 = 0x0071;
 const SYM_F: u32 = 0x0066;
 
@@ -141,6 +144,12 @@ enum Action {
     Spawn,
     CloseFocused,
     ToggleMaximize,
+    /// Cycle focus to the next window.
+    CycleWindows,
+    /// Ask the shell to run its i-th launcher. The compositor deliberately does
+    /// not know the launcher list — the shell owns it — so this is forwarded
+    /// rather than duplicated.
+    LaunchNth(usize),
 }
 
 /// What a Super+drag is doing to the window under the cursor.
@@ -778,7 +787,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("[starx] WAYLAND_DISPLAY={socket}  output {}x{}", mode.size.w, mode.size.h);
     println!(
         "[starx] Super+Return new terminal | Super+Q close | Super+F maximize\n\
-         [starx] Super+left-drag move | Super+right-drag resize | click to focus"
+         [starx] Super+1..5 launch | Alt+Tab cycle | Super+drag move, right-drag resize"
     );
     state.spawn_bar();
     state.spawn_terminal();
@@ -828,6 +837,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     serial,
                     time,
                     |state, modifiers, handle| {
+                        if pressed && modifiers.alt && handle.modified_sym().raw() == SYM_TAB {
+                            state.pending.push(Action::CycleWindows);
+                            return FilterResult::Intercept(());
+                        }
                         if pressed && modifiers.logo {
                             match handle.modified_sym().raw() {
                                 SYM_RETURN => {
@@ -840,6 +853,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 }
                                 SYM_F => {
                                     state.pending.push(Action::ToggleMaximize);
+                                    return FilterResult::Intercept(());
+                                }
+                                sym @ SYM_1..=0x0035 => {
+                                    state.pending
+                                        .push(Action::LaunchNth((sym - SYM_1) as usize));
                                     return FilterResult::Intercept(());
                                 }
                                 _ => {}
@@ -955,6 +973,29 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     if let Some(window) = state.focused_window() {
                         if let Some(toplevel) = window.toplevel() {
                             toplevel.send_close();
+                        }
+                    }
+                }
+                Action::CycleWindows => {
+                    // elements() runs bottom to top, so raising the bottom-most
+                    // window brings the least recently raised one forward —
+                    // repeat and you cycle the whole stack.
+                    if let Some(next) = state.space.elements().next().cloned() {
+                        state.space.raise_element(&next, true);
+                        if let (Some(kb), Some(surface)) =
+                            (state.seat.get_keyboard(), next.wl_surface())
+                        {
+                            let sf = surface.into_owned();
+                            kb.set_focus(&mut state, Some(sf), SERIAL_COUNTER.next_serial());
+                        }
+                    }
+                }
+                Action::LaunchNth(i) => {
+                    if let (Some(ctl), Some(addr)) =
+                        (state.ctl.as_ref(), state.shell_addr.as_ref())
+                    {
+                        if let Some(path) = addr.as_pathname() {
+                            let _ = ctl.send_to(format!("launch {i}").as_bytes(), path);
                         }
                     }
                 }

@@ -302,6 +302,7 @@ impl Shell {
         let Some(ctl) = self.ctl.as_ref() else { return false };
         let mut buf = [0u8; 256];
         let mut changed = false;
+        let mut launch = None;
         while let Ok(n) = ctl.recv(&mut buf) {
             if n == 0 {
                 break;
@@ -312,7 +313,16 @@ impl Shell {
                     self.focused = id.to_string();
                     changed = true;
                 }
+            } else if let Some(n) = msg.strip_prefix("launch ") {
+                // The compositor owns the keybinding; the shell owns the
+                // launcher list, so it does the spawning.
+                if let Ok(i) = n.parse::<usize>() {
+                    launch = Some(i);
+                }
             }
+        }
+        if let Some(i) = launch {
+            self.spawn(i);
         }
         changed
     }
