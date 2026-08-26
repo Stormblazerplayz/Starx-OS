@@ -25,7 +25,7 @@ use smithay::backend::allocator::Fourcc;
 use smithay::backend::renderer::element::surface::WaylandSurfaceRenderElement;
 use smithay::backend::renderer::element::texture::TextureRenderElement;
 use smithay::backend::renderer::element::{Id, Kind};
-use smithay::backend::renderer::{ImportMem, Renderer};
+use smithay::backend::renderer::{ExportMem, ImportMem, Renderer};
 use smithay::backend::renderer::gles::{GlesRenderer, GlesTexture};
 use smithay::backend::renderer::utils::on_commit_buffer_handler;
 use smithay::backend::renderer::Color32F;
@@ -42,7 +42,7 @@ use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::reexports::wayland_server::protocol::{wl_buffer, wl_output, wl_seat};
 use smithay::reexports::wayland_server::{Client, Display, ListeningSocket};
 use smithay::reexports::winit::platform::pump_events::PumpStatus;
-use smithay::utils::{Point, Logical, Serial, Transform, SERIAL_COUNTER};
+use smithay::utils::{Logical, Point, Rectangle, Serial, Transform, SERIAL_COUNTER};
 use smithay::wayland::buffer::BufferHandler;
 use smithay::wayland::compositor::{
     with_states, CompositorClientState, CompositorHandler, CompositorState,
@@ -675,6 +675,15 @@ fn wallpaper_snapshot(path: &str, w: i32, h: i32) -> Result<(), Box<dyn std::err
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = std::env::args().collect();
+    // --screenshot <path> [frames]: run normally, then read the composited
+    // framebuffer back and write it out. Without this the compositor cannot be
+    // inspected at all except by a human looking at the screen.
+    let shot: Option<(String, u32)> = args.iter().position(|a| a == "--screenshot").map(|i| {
+        (
+            args.get(i + 1).cloned().unwrap_or_else(|| "screen.png".into()),
+            args.get(i + 2).and_then(|v| v.parse().ok()).unwrap_or(120),
+        )
+    });
     if let Some(i) = args.iter().position(|a| a == "--wallpaper-snapshot") {
         let path = args.get(i + 1).cloned().unwrap_or_else(|| "wallpaper.png".into());
         let w = args.get(i + 2).and_then(|v| v.parse().ok()).unwrap_or(1280);
@@ -764,9 +773,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // tracker derives its transform from the output, so declaring the flip here
     // un-inverts the whole scene — and logical space then matches what you see,
     // so pointer coordinates need no remapping.
+    // Normal. An earlier Flipped180 here was a misdiagnosis: it appeared to fix
+    // an inverted scene, but the output transform is a statement about how the
+    // display is physically mounted, so it also mirrors layout and input. A
+    // screenshot of the composited framebuffer settled it.
     output.change_current_state(
         Some(mode),
-        Some(Transform::Flipped180),
+        Some(Transform::Normal),
         Some(Scale::Integer(1)),
         Some((0, 0).into()),
     );
@@ -794,6 +807,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let mut clients = Vec::new();
     let start = std::time::Instant::now();
+    let mut shot_frame: u32 = 0;
 
     // The loop is not driven by vsync — winit's pump_events returns
     // immediately — so without a budget it spins as fast as the CPU allows,
@@ -1041,6 +1055,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
         {
             let output_size = backend.window_size().to_logical(1);
+            let backend_size = backend.window_size();
             // Buffer age tells the damage tracker how stale this buffer is, so
             // it can repaint only what changed since that buffer was last used.
             // Passing 0 means "contents unknown", which forces a full redraw
@@ -1048,11 +1063,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let age = backend.buffer_age().unwrap_or(0);
             let (renderer, mut framebuffer) = backend.bind()?;
 
-            let mut elements: Vec<StarxElement> = state
-                .space
-                .render_elements_for_output(renderer, &output, 1.0)
-                .map(|v| v.into_iter().map(StarxElement::Space).collect())
-                .unwrap_or_default();
+            // space_render_elements, not Space::render_elements_for_output: the
+            // latter builds layer surfaces as SpaceElements::Layer, which
+            // positions them at the output origin and ignores the layer map
+            // entirely — the bar rendered at (0,0) instead of its arranged
+            // (381,740). This one consults layer_map.layer_geometry().
+            let mut elements: Vec<StarxElement> = smithay::desktop::space::space_render_elements(
+                renderer,
+                [&state.space],
+                &output,
+                1.0,
+            )
+            .map(|v| v.into_iter().map(StarxElement::Space).collect())
+            .unwrap_or_default();
 
             // Below the windows, above the wallpaper.
             let focus_surface = state.seat.get_keyboard().and_then(|k| k.current_focus());
@@ -1153,6 +1176,34 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let result =
                 damage_tracker.render_output(renderer, &mut framebuffer, age, &elements, GROUND)?;
             presented = result.damage.is_some();
+
+            if let Some((path, after)) = shot.as_ref() {
+                shot_frame += 1;
+                if shot_frame >= *after {
+                    let region = Rectangle::from_size(
+                        backend_size.to_logical(1).to_buffer(1, Transform::Normal),
+                    );
+                    match renderer
+                        .copy_framebuffer(&framebuffer, region, Fourcc::Abgr8888)
+                        .and_then(|m| renderer.map_texture(&m).map(|d| d.to_vec()))
+                    {
+                        Ok(rgba) => {
+                            let (w, h) = (backend_size.w as u32, backend_size.h as u32);
+                            if let Ok(f) = std::fs::File::create(path) {
+                                let mut enc = png::Encoder::new(std::io::BufWriter::new(f), w, h);
+                                enc.set_color(png::ColorType::Rgba);
+                                enc.set_depth(png::BitDepth::Eight);
+                                if let Ok(mut wr) = enc.write_header() {
+                                    let _ = wr.write_image_data(&rgba);
+                                }
+                                println!("[starx] wrote {path} ({w}x{h})");
+                            }
+                        }
+                        Err(e) => eprintln!("[starx] screenshot failed: {e:?}"),
+                    }
+                    return Ok(());
+                }
+            }
 
             // Frame callbacks go out regardless of whether we presented — they
             // are what drives a client's own animation, and the shell clock
