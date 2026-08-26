@@ -14,6 +14,9 @@ smithay = { version = "0.7", default-features = false, features = [
     "desktop",
 ] }
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+# Only used by --wallpaper-snapshot, which is how the wallpaper gets reviewed
+# without a running compositor.
+png = "0.17"
 
 [[bin]]
 name = "starx-compositor"

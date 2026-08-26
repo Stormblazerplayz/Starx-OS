@@ -101,6 +101,16 @@ struct Shell {
 }
 
 fn main() {
+    // --snapshot <path>: render one frame to a PNG and exit. The bar is only
+    // ever visible inside a running compositor, so this is the only way to
+    // inspect its output directly - including from CI or a headless shell.
+    let args: Vec<String> = std::env::args().collect();
+    if let Some(i) = args.iter().position(|a| a == "--snapshot") {
+        let path = args.get(i + 1).cloned().unwrap_or_else(|| "bar.png".into());
+        snapshot(&path);
+        return;
+    }
+
     let conn = match Connection::connect_to_env() {
         Ok(c) => c,
         Err(e) => {
@@ -164,6 +174,40 @@ fn main() {
     loop {
         if queue.blocking_dispatch(&mut shell).is_err() || shell.exit {
             break;
+        }
+    }
+}
+
+/// Render one representative frame to a PNG, with stand-in windows so the
+/// window-chip styling is visible too.
+fn snapshot(path: &str) {
+    let Some(mut text) = Text::new() else {
+        eprintln!("[shell] no usable font");
+        std::process::exit(1);
+    };
+    let mut stats = Stats::new();
+    stats.refresh();
+    let (clock, date) = sys::clock();
+
+    let wins = vec![
+        WinEntry { title: "foot".into(), id: "1".into(), focused: true },
+        WinEntry { title: "Epiphany — Starx".into(), id: "2".into(), focused: false },
+    ];
+
+    let layout = Layout::compute(&text, &stats, &clock, &date, &wins);
+    let w = layout.width.ceil() as u32;
+    let mut pm = Pixmap::new(w, render::H as u32).expect("pixmap");
+
+    // The bar is translucent; on a transparent PNG its own contrast is
+    // impossible to judge, so composite it over the wallpaper charcoal.
+    pm.fill(tiny_skia::Color::from_rgba8(30, 31, 41, 255));
+    render::draw(&mut pm, &mut text, &layout, &stats, &clock, &date, &wins, None);
+
+    match pm.save_png(path) {
+        Ok(()) => println!("[shell] wrote {path} ({w}x{})", render::H as u32),
+        Err(e) => {
+            eprintln!("[shell] could not write {path}: {e}");
+            std::process::exit(1);
         }
     }
 }

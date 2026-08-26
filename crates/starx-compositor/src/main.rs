@@ -599,7 +599,35 @@ impl ClientData for ClientState {
 
 // -------------------------------------------------------------------- main
 
+/// Write the wallpaper to a PNG and exit.
+///
+/// The wallpaper only exists inside a running compositor, so this is the only
+/// way to review it directly.
+fn wallpaper_snapshot(path: &str, w: i32, h: i32) -> Result<(), Box<dyn std::error::Error>> {
+    let argb = wallpaper::generate(w, h);
+    // generate() emits ARGB8888 (B,G,R,A in memory); PNG wants RGBA.
+    let mut rgba = Vec::with_capacity(argb.len());
+    for px in argb.chunks_exact(4) {
+        rgba.extend_from_slice(&[px[2], px[1], px[0], px[3]]);
+    }
+    let file = std::fs::File::create(path)?;
+    let mut enc = png::Encoder::new(std::io::BufWriter::new(file), w as u32, h as u32);
+    enc.set_color(png::ColorType::Rgba);
+    enc.set_depth(png::BitDepth::Eight);
+    enc.write_header()?.write_image_data(&rgba)?;
+    println!("[starx] wrote {path} ({w}x{h})");
+    Ok(())
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let args: Vec<String> = std::env::args().collect();
+    if let Some(i) = args.iter().position(|a| a == "--wallpaper-snapshot") {
+        let path = args.get(i + 1).cloned().unwrap_or_else(|| "wallpaper.png".into());
+        let w = args.get(i + 2).and_then(|v| v.parse().ok()).unwrap_or(1280);
+        let h = args.get(i + 3).and_then(|v| v.parse().ok()).unwrap_or(800);
+        return wallpaper_snapshot(&path, w, h);
+    }
+
     if let Ok(filter) = tracing_subscriber::EnvFilter::try_from_default_env() {
         tracing_subscriber::fmt().with_env_filter(filter).init();
     }

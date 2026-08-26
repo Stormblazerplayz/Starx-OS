@@ -1549,6 +1549,7 @@ dependencies = [
 name = "starx-compositor"
 version = "0.1.0"
 dependencies = [
+ "png",
  "smithay",
  "tracing-subscriber",
 ]

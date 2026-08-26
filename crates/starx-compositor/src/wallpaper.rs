@@ -19,7 +19,7 @@ const INDIGO: [f32; 3] = [0.388, 0.400, 0.945];
 const SKY: [f32; 3] = [0.353, 0.647, 0.925];
 const CYAN: [f32; 3] = [0.055, 0.647, 0.914];
 const BLUE: [f32; 3] = [0.145, 0.388, 0.922];
-const DEEPBLUE: [f32; 3] = [0.114, 0.231, 0.800];
+const DEEPBLUE: [f32; 3] = [0.153, 0.322, 0.878];
 const MAGENTA: [f32; 3] = [0.851, 0.275, 0.937];
 const PINK: [f32; 3] = [0.910, 0.475, 0.976];
 const LAVENDER: [f32; 3] = [0.769, 0.710, 0.992];
@@ -47,26 +47,27 @@ const fn cap(
 }
 
 /// Painted in order, so later entries sit on top.
+///
+/// Capsules either overlap generously or clear each other outright — a thin
+/// sliver of background between two near-parallel pills reads as a rendering
+/// artifact, not as composition.
 const SHAPES: &[Capsule] = &[
-    // ---- top left: violet to sky, running down-right at 45 degrees
-    cap((-0.14, -0.04), (0.28, 0.30), 0.105, VIOLET, SKY),
-    cap((0.04, -0.16), (0.46, 0.20), 0.088, ORCHID, SKY),
-    cap((-0.06, 0.10), (0.16, 0.28), 0.070, LAVENDER, INDIGO),
-    // ---- top right: rounder, magenta through orchid
-    cap((0.80, -0.14), (0.88, -0.02), 0.115, MAGENTA, ORCHID),
-    cap((1.02, -0.08), (1.16, 0.10), 0.135, PINK, ORCHID),
-    cap((0.94, 0.10), (1.04, 0.20), 0.098, LAVENDER, ORCHID),
-    cap((1.14, 0.16), (1.26, 0.30), 0.120, ORCHID, VIOLET),
-    // ---- bottom left: cyan through deep blue
-    cap((-0.16, 0.62), (0.06, 0.80), 0.098, CYAN, BLUE),
-    cap((-0.10, 0.86), (0.30, 1.16), 0.115, CYAN, BLUE),
-    cap((0.06, 0.80), (0.40, 1.06), 0.082, DEEPBLUE, BLUE),
-    cap((0.16, 1.00), (0.46, 1.22), 0.092, BLUE, SKY),
+    // ---- top left: violet through sky, running down-right
+    cap((-0.20, -0.06), (0.24, 0.32), 0.100, LAVENDER, SKY),
+    cap((-0.04, -0.20), (0.42, 0.18), 0.092, VIOLET, SKY),
+    cap((0.14, -0.30), (0.54, 0.04), 0.076, ORCHID, INDIGO),
+    // ---- top right: capsules, not blobs — long axes, clear overlap
+    cap((0.78, -0.22), (1.14, 0.10), 0.115, MAGENTA, ORCHID),
+    cap((0.96, -0.06), (1.30, 0.24), 0.105, PINK, VIOLET),
+    cap((0.86, 0.16), (1.16, 0.42), 0.082, LAVENDER, ORCHID),
+    // ---- bottom left: cyan through blue, running up-right
+    cap((-0.20, 0.72), (0.16, 1.04), 0.104, CYAN, BLUE),
+    cap((-0.06, 0.94), (0.34, 1.28), 0.096, SKY, DEEPBLUE),
+    cap((0.14, 0.82), (0.44, 1.08), 0.078, DEEPBLUE, BLUE),
     // ---- bottom right: lavender and pink, running up-right
-    cap((0.74, 1.10), (1.10, 0.80), 0.100, LAVENDER, PINK),
-    cap((0.90, 1.22), (1.24, 0.94), 0.112, ORCHID, LAVENDER),
-    cap((1.06, 1.06), (1.30, 0.86), 0.078, PINK, LAVENDER),
-    cap((0.98, 0.72), (1.22, 0.56), 0.070, LAVENDER, ORCHID),
+    cap((0.70, 1.16), (1.10, 0.82), 0.104, LAVENDER, PINK),
+    cap((0.88, 1.30), (1.26, 0.96), 0.112, ORCHID, LAVENDER),
+    cap((0.94, 0.78), (1.24, 0.56), 0.074, PINK, LAVENDER),
 ];
 
 fn smoothstep(e0: f32, e1: f32, x: f32) -> f32 {

@@ -1,3 +1,6 @@
 /target
 /build
 /kernel
+
+# Snapshot previews are build output, not source.
+*-preview.png
