@@ -196,40 +196,63 @@ fn glyph_alpha(g: Glyph, x: f32, y: f32) -> f32 {
     let aa = |d: f32| 1.0 - smoothstep(-0.7, 0.7, d);
     match g {
         Glyph::Terminal => {
-            let c1 = sd_segment(x, y, -5.0, -4.0, -0.5, 0.0) - 1.1;
-            let c2 = sd_segment(x, y, -0.5, 0.0, -5.0, 4.0) - 1.1;
-            let bar = sd_segment(x, y, 1.5, 4.0, 5.5, 4.0) - 1.1;
+            // Chevron and underscore.
+            let c1 = sd_segment(x, y, -6.0, -4.5, -1.0, 0.0) - 1.2;
+            let c2 = sd_segment(x, y, -1.0, 0.0, -6.0, 4.5) - 1.2;
+            let bar = sd_segment(x, y, 1.5, 4.5, 6.5, 4.5) - 1.2;
             aa(c1).max(aa(c2)).max(aa(bar))
         }
         Glyph::Browser => {
+            // Globe: ring, equator, and a meridian ellipse, clipped inside.
             let r = (x * x + y * y).sqrt();
-            let ring = (r - 6.0).abs() - 1.1;
-            let meridian = ((x / 0.45).powi(2) + y * y).sqrt() - 6.0;
-            aa(ring).max(aa(meridian.abs() - 1.0) * (1.0 - smoothstep(5.0, 6.5, r)))
+            let inside = 1.0 - smoothstep(6.2, 7.2, r);
+            let ring = aa((r - 6.8).abs() - 1.1);
+            let equator = aa(sd_segment(x, y, -6.2, 0.0, 6.2, 0.0) - 0.9) * inside;
+            let e = ((x / 0.42).powi(2) + y * y).sqrt() - 6.8;
+            let meridian = aa(e.abs() - 0.9) * inside;
+            ring.max(equator).max(meridian)
         }
         Glyph::Files => {
-            let body = sd_round_rect(x, y + 1.0, 6.5, 4.6, 1.5);
-            let tab = sd_round_rect(x + 3.4, y - 4.0, 3.0, 1.4, 0.7);
-            aa(body.abs() - 1.1).max(aa(tab))
+            // Solid folder: tab unioned with body. Filled shapes survive small
+            // sizes far better than outlines.
+            let tab = sd_round_rect(x + 3.2, y - 4.6, 3.4, 1.5, 0.8);
+            let body = sd_round_rect(x, y + 0.8, 7.0, 4.8, 1.4);
+            aa(body.min(tab))
         }
         Glyph::Editor => {
-            let mut a: f32 = 0.0;
-            for (i, w) in [6.0_f32, 4.5, 5.2].iter().enumerate() {
-                let ly = -4.0 + i as f32 * 4.0;
-                a = a.max(aa(sd_segment(x, y, -*w, ly, *w, ly) - 1.0));
+            // A page with text lines.
+            let page = sd_round_rect(x, y, 5.4, 7.2, 1.4);
+            let clip = 1.0 - smoothstep(-0.5, 0.5, page);
+            let mut a = aa(page.abs() - 1.0);
+            for (i, w) in [3.2_f32, 3.2, 2.2].iter().enumerate() {
+                let ly = -3.2 + i as f32 * 3.2;
+                a = a.max(aa(sd_segment(x, y, -*w, ly, *w, ly) - 0.8) * clip);
             }
             a
         }
         Glyph::Calculator => {
-            let mut a: f32 = 0.0;
-            for sy in [-3.0_f32, 3.0] {
-                for sx in [-3.0_f32, 3.0] {
-                    a = a.max(aa(sd_round_rect(x - sx, y - sy, 1.9, 1.9, 0.7)));
+            // Body, screen, and four keys.
+            let body = sd_round_rect(x, y, 5.8, 7.2, 1.6);
+            let mut a = aa(body.abs() - 1.0);
+            a = a.max(aa(sd_round_rect(x, y + 4.2, 3.6, 1.5, 0.6)));
+            for ky in [-0.4_f32, 3.0] {
+                for kx in [-2.6_f32, 2.6] {
+                    let d = ((x - kx).powi(2) + (y - ky).powi(2)).sqrt() - 1.15;
+                    a = a.max(aa(d));
                 }
             }
             a
         }
     }
+}
+
+/// A tiny window — frame plus titlebar rule — for the window-list tiles.
+fn window_glyph(x: f32, y: f32) -> f32 {
+    let aa = |d: f32| 1.0 - smoothstep(-0.7, 0.7, d);
+    let frame = sd_round_rect(x, y, 6.8, 5.2, 1.2);
+    let clip = 1.0 - smoothstep(-0.5, 0.5, frame);
+    let bar = aa(sd_segment(x, y, -6.8, -2.2, 6.8, -2.2) - 0.7) * clip;
+    aa(frame.abs() - 1.0).max(bar)
 }
 
 // ------------------------------------------------------------------ render
@@ -358,6 +381,15 @@ pub fn generate(state: &State) -> (Vec<u8>, i32, i32) {
                         rgb[c] = rgb[c] * (1.0 - t_in * fill) + tint[c] * t_in * fill;
                     }
                     alpha = (alpha * (1.0 - t_in) + 1.0 * t_in).min(1.0);
+
+                    let ga = window_glyph(px - tcx, py - cy + 1.5);
+                    if ga > 0.0 {
+                        // Dark ink on the bright focused tile, light on dim.
+                        let ink = if *focused { 0.05_f32 } else { 0.88 };
+                        for c in rgb.iter_mut() {
+                            *c = *c * (1.0 - ga) + ink * ga;
+                        }
+                    }
                 }
                 // Running dot.
                 let dot = sd_round_rect(px - tcx, py - (h as f32 - 5.0), 5.0, 1.4, 1.4);
