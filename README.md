@@ -87,18 +87,15 @@ starx-shell --snapshot bar.png 3                # 3 = magnification
 
 - **M1 — done.** Boots to your own PID 1 and a shell. First boot 2026-07-29: 42.6 MB at init,
   kernel 6.12.0, `ps` confirms `/init` is PID 1.
-- **M2 — you are here.** A compositor: talks to the GPU, draws a solid color, reads your mouse
-  and keyboard.
+- **M2 — done.** A compositor: talks to the GPU, reads your mouse and keyboard.
 - **M3 — mostly.** Real Wayland clients, focus, raise, move, resize, maximize, close.
-- **M4** — The look. Blur, rounded corners, shadows, animation. The green/blue glass.
-- **M5 — started.** The bar: launchers, live window list, clock, CPU and RAM.
+- **M4 — partly.** Wallpaper and window shadows are in. Rounded corners and blur are not.
+- **M5 — you are here.** The bar: launchers, live window list, clock, CPU and RAM.
 - **M6** — Real hardware. Audio, wifi, sleep/resume.
 
-M2 is the big jump and where it starts feeling like an OS.
-
-**Read [DESIGN.md](DESIGN.md) before starting M2.** The visual direction — liquid glass,
-floating, minimalist — constrains the renderer architecture from the first commit. It cannot
-be bolted on at M4.
+**Read [DESIGN.md](DESIGN.md) before changing how anything looks.** It carries the palette,
+the geometry, and the reasoning behind the compositor/shell split — including which readings
+are real and which indicators are deliberately absent.
 
 ---
 
