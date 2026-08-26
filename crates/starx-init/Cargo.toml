@@ -1,0 +1,15 @@
+[package]
+name = "starx-init"
+description = "PID 1 for Starx"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+# Raw syscalls only — mount(2), waitpid(2), setsid(2). No runtime, no allocator
+# games, nothing that could fail before /proc exists.
+libc = "0.2"
+
+[[bin]]
+name = "starx-init"
+path = "src/main.rs"

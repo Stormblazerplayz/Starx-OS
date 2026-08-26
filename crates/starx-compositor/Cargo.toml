@@ -1,0 +1,20 @@
+[package]
+name = "starx-compositor"
+description = "Starx compositor — a Wayland server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+smithay = { version = "0.7", default-features = false, features = [
+    "backend_winit",     # run as a window during development
+    "backend_egl",
+    "renderer_gl",
+    "wayland_frontend",
+    "desktop",
+] }
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[[bin]]
+name = "starx-compositor"
+path = "src/main.rs"

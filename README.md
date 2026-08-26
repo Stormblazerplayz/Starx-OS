@@ -1,0 +1,101 @@
+# Starx
+
+Your own operating system. Built on the Linux kernel, with everything above it written by you.
+
+---
+
+## What this actually is (plain English)
+
+An OS is really two halves:
+
+**The engine (kernel).** Talks to your hardware — GPU, disk, keyboard, network card. Writing
+this from scratch means writing GPU drivers, which is a career, not a project. So we use Linux.
+That's not cheating; it's the same thing Android, SteamOS, and ChromeOS do.
+
+**The car (userland).** Everything else. The first program that runs at boot. The thing that
+draws windows on screen. The taskbar, the launcher, the settings. *This is what you're building*,
+and this is what makes it yours rather than "Linux with a theme."
+
+Right now we're building the very first piece of the car: **the ignition.**
+
+---
+
+## The three commands
+
+Everything happens inside WSL2 (the Linux environment already on your PC). Open it by typing
+`wsl` in a terminal.
+
+```sh
+./scripts/setup.sh     # once, ~5 min   - installs the tools
+./scripts/build.sh     # ~10-20 min     - builds the kernel + your OS
+./scripts/run.sh       # instant        - boots it
+```
+
+After `run.sh` you get a black window with white text — that's Starx booting. It prints a
+banner, mounts its filesystems, reports how much RAM it's using, and drops you at a prompt.
+
+**To quit QEMU:** press `Ctrl+A`, let go, then press `X`.
+
+---
+
+## What each folder is
+
+| Path | What it is |
+|---|---|
+| `crates/starx-init/` | **The first program that runs.** See below. |
+| `scripts/` | Build and run scripts. You mostly just run these. |
+| `kernel/` | The Linux kernel source + the compiled engine. Downloaded, not written by you. |
+| `build/` | Output. Throwaway — safe to delete anytime. |
+
+---
+
+## About `starx-init` — the important one
+
+On Linux, the kernel boots and then hands control to exactly one program, called **PID 1**.
+That program is the root of everything; every other program on the system is its descendant.
+
+On normal Linux that's `systemd`. On Starx it's **yours**, and it's already written —
+`crates/starx-init/src/main.rs`. Read it. It's short and it does four real things:
+
+1. **Mounts the pseudo-filesystems.** `/proc`, `/sys`, `/dev` — these aren't real folders on
+   disk, they're live views into the kernel. Nothing works without them.
+2. **Reports memory.** Prints exactly how much RAM the system is using. Your 4 GB target,
+   measured from the first second.
+3. **Starts a shell** so you have something to type into.
+4. **Reaps zombies, forever.** When any program anywhere on the system exits, PID 1 is
+   responsible for cleaning it up. If PID 1 ever exits, the kernel panics. So it loops forever.
+
+That's a real init system. It's about 120 lines.
+
+---
+
+## Where this goes next
+
+- **M1 — done.** Boots to your own PID 1 and a shell. First boot 2026-07-29: 42.6 MB at init,
+  kernel 6.12.0, `ps` confirms `/init` is PID 1.
+- **M2 — you are here.** A compositor: talks to the GPU, draws a solid color, reads your mouse
+  and keyboard.
+- **M3** — Window management. Run Firefox on it.
+- **M4** — The look. Blur, rounded corners, shadows, animation. The green/blue glass.
+- **M5** — Desktop shell: panel, launcher, notifications.
+- **M6** — Real hardware. Audio, wifi, sleep/resume.
+
+M2 is the big jump and where it starts feeling like an OS.
+
+**Read [DESIGN.md](DESIGN.md) before starting M2.** The visual direction — liquid glass,
+floating, minimalist — constrains the renderer architecture from the first commit. It cannot
+be bolted on at M4.
+
+---
+
+## If something breaks
+
+**`bad interpreter: No such file or directory`** — Windows line endings. Fix:
+
+```sh
+sed -i 's/\r$//' scripts/*.sh && chmod +x scripts/*.sh
+```
+
+**Build fails on a missing package** — rerun `./scripts/setup.sh`.
+
+**QEMU window never appears** — that's expected, it's text-only in your terminal.
