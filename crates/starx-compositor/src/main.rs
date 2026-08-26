@@ -384,9 +384,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         size: backend.window_size(),
         refresh: 60_000,
     };
+    // Flipped180, not Normal: the winit backend's GL framebuffer is y-inverted
+    // (minimal.rs renders with Flipped180 for the same reason). The damage
+    // tracker derives its transform from the output, so declaring the flip here
+    // un-inverts the whole scene — and logical space then matches what you see,
+    // so pointer coordinates need no remapping.
     output.change_current_state(
         Some(mode),
-        Some(Transform::Normal),
+        Some(Transform::Flipped180),
         Some(Scale::Integer(1)),
         Some((0, 0).into()),
     );
