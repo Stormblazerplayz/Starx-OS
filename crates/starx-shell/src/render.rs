@@ -33,8 +33,13 @@ pub enum Target {
 #[derive(Clone, Copy)]
 pub struct Launcher {
     pub label: &'static str,
-    pub exec: &'static str,
+    /// Candidate programs, best first; the first that resolves is used. A
+    /// leading `~/` is expanded against $HOME.
+    pub execs: &'static [&'static str],
     pub args: &'static [&'static str],
+    /// Environment the program needs. Firefox, for one, only picks Wayland
+    /// over XWayland when told to.
+    pub env: &'static [(&'static str, &'static str)],
     icon: Icon,
     from: u32,
     to: u32,
@@ -49,12 +54,40 @@ enum Icon {
     Calculator,
 }
 
+const WAYLAND_FF: &[(&str, &str)] = &[("MOZ_ENABLE_WAYLAND", "1")];
+
 pub const LAUNCHERS: &[Launcher] = &[
-    Launcher { label: "Terminal", exec: "foot", args: &[], icon: Icon::Terminal, from: 0x22d3ee, to: 0x0ea5e9 },
-    Launcher { label: "Browser", exec: "epiphany-browser", args: &[], icon: Icon::Browser, from: 0x60a5fa, to: 0x2563eb },
-    Launcher { label: "Files", exec: "nautilus", args: &[], icon: Icon::Files, from: 0x8b5cf6, to: 0x6366f1 },
-    Launcher { label: "Editor", exec: "gnome-text-editor", args: &[], icon: Icon::Editor, from: 0xc4b5fd, to: 0xa78bfa },
-    Launcher { label: "Calculator", exec: "gnome-calculator", args: &[], icon: Icon::Calculator, from: 0xf0abfc, to: 0xd946ef },
+    Launcher {
+        label: "Terminal",
+        execs: &["foot", "alacritty", "kitty", "xterm"],
+        args: &[], env: &[],
+        icon: Icon::Terminal, from: 0x22d3ee, to: 0x0ea5e9,
+    },
+    Launcher {
+        label: "Browser",
+        // The tarball under ~/.local/opt needs no root, so it is tried first.
+        execs: &["~/.local/opt/firefox/firefox", "firefox", "epiphany-browser", "chromium"],
+        args: &[], env: WAYLAND_FF,
+        icon: Icon::Browser, from: 0x60a5fa, to: 0x2563eb,
+    },
+    Launcher {
+        label: "Files",
+        execs: &["nautilus", "thunar", "pcmanfm", "nemo", "dolphin"],
+        args: &[], env: &[],
+        icon: Icon::Files, from: 0x8b5cf6, to: 0x6366f1,
+    },
+    Launcher {
+        label: "Editor",
+        execs: &["gnome-text-editor", "gedit", "mousepad", "kate"],
+        args: &[], env: &[],
+        icon: Icon::Editor, from: 0xc4b5fd, to: 0xa78bfa,
+    },
+    Launcher {
+        label: "Calculator",
+        execs: &["gnome-calculator", "galculator", "kcalc"],
+        args: &[], env: &[],
+        icon: Icon::Calculator, from: 0xf0abfc, to: 0xd946ef,
+    },
 ];
 
 /// An open window, as the shell sees it.

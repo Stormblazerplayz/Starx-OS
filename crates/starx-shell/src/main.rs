@@ -90,8 +90,8 @@ struct Shell {
 
     text: Text,
     stats: Stats,
-    /// Which launchers have their program installed.
-    available: Vec<bool>,
+    /// Resolved program path per launcher, None when nothing matched.
+    resolved: Vec<Option<String>>,
 
     width: u32,
     height: u32,
@@ -166,7 +166,7 @@ fn main() {
         pointer: None,
         text,
         stats: Stats::new(),
-        available: LAUNCHERS.iter().map(|l| sys::on_path(l.exec)).collect(),
+        resolved: LAUNCHERS.iter().map(|l| sys::resolve(l.execs)).collect(),
         width: 600,
         height: render::H as u32,
         configured: false,
@@ -180,8 +180,8 @@ fn main() {
 
     let missing: Vec<&str> = LAUNCHERS
         .iter()
-        .zip(&shell.available)
-        .filter(|(_, ok)| !**ok)
+        .zip(&shell.resolved)
+        .filter(|(_, r)| r.is_none())
         .map(|(l, _)| l.label)
         .collect();
     if missing.is_empty() {
@@ -230,7 +230,8 @@ fn snapshot(path: &str) {
     // The bar is translucent; on a transparent PNG its own contrast is
     // impossible to judge, so composite it over the wallpaper charcoal.
     pm.fill(tiny_skia::Color::from_rgba8(30, 31, 41, 255));
-    let available: Vec<bool> = LAUNCHERS.iter().map(|l| sys::on_path(l.exec)).collect();
+    let available: Vec<bool> =
+        LAUNCHERS.iter().map(|l| sys::resolve(l.execs).is_some()).collect();
     render::draw(&mut pm, &mut text, &layout, &stats, &clock, &date, &wins, None, &available);
 
     // Optional integer magnification, nearest-neighbour: shows exactly the
@@ -267,14 +268,19 @@ fn snapshot(path: &str) {
 impl Shell {
     fn spawn(&self, i: usize) {
         let Some(l) = LAUNCHERS.get(i) else { return };
-        if !self.available.get(i).copied().unwrap_or(true) {
+        let Some(Some(exec)) = self.resolved.get(i) else {
             eprintln!("[shell] {} is not installed", l.label);
             return;
+        };
+        let mut cmd = Command::new(exec);
+        cmd.args(l.args);
+        for (k, v) in l.env {
+            cmd.env(k, v);
         }
-        match Command::new(l.exec).args(l.args).spawn() {
-            Ok(_) => println!("[shell] launched {}", l.label),
-            // A launcher for an app that is not installed should say so, not die.
-            Err(e) => eprintln!("[shell] {} unavailable: {e}", l.label),
+        match cmd.spawn() {
+            Ok(_) => println!("[shell] launched {} ({exec})", l.label),
+            // A launcher whose program vanished should say so, not die.
+            Err(e) => eprintln!("[shell] {} failed: {e}", l.label),
         }
     }
 
@@ -322,6 +328,11 @@ impl Shell {
             self.spawn(i);
         }
         changed
+    }
+
+    /// Per-launcher availability, for the renderer's dimming.
+    fn availability(&self) -> Vec<bool> {
+        self.resolved.iter().map(|r| r.is_some()).collect()
     }
 
     fn draw(&mut self, qh: &QueueHandle<Self>) {
@@ -380,6 +391,9 @@ impl Shell {
         }
         self.sig = sig;
 
+        // Computed before the pool is borrowed mutably below.
+        let available = self.availability();
+
         let (w, h) = (self.width.max(1), self.height.max(1));
         let stride = w as i32 * 4;
         let Ok((buffer, canvas)) =
@@ -400,7 +414,7 @@ impl Shell {
             &date,
             &wins,
             self.hover,
-            &self.available,
+            &available,
         );
 
         // tiny-skia is premultiplied RGBA; wl_shm Argb8888 is premultiplied

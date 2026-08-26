@@ -108,14 +108,40 @@ pub fn clock() -> (String, String) {
     (time, date)
 }
 
-/// Is `exec` runnable — i.e. present on PATH?
-///
-/// The bar dims launchers whose program is not installed. A tile that looks
-/// active but silently does nothing is worse than one that says it cannot.
-pub fn on_path(exec: &str) -> bool {
-    if exec.contains('/') {
-        return std::path::Path::new(exec).exists();
+/// Expand a leading `~/` against $HOME.
+fn expand(exec: &str) -> String {
+    match exec.strip_prefix("~/") {
+        Some(rest) => match std::env::var("HOME") {
+            Ok(home) => format!("{home}/{rest}"),
+            Err(_) => exec.to_string(),
+        },
+        None => exec.to_string(),
     }
-    let Ok(path) = std::env::var("PATH") else { return false };
-    std::env::split_paths(&path).any(|dir| dir.join(exec).exists())
+}
+
+/// Resolve the first runnable candidate, if any.
+///
+/// Launchers list alternatives rather than one binary: a browser might be a
+/// tarball under ~/.local/opt, or Firefox on PATH, or Epiphany. The bar dims a
+/// launcher only when *none* of them resolve — a tile that looks active but
+/// silently does nothing is worse than one that says it cannot.
+pub fn resolve(candidates: &[&str]) -> Option<String> {
+    for c in candidates {
+        let full = expand(c);
+        if full.contains('/') {
+            if std::path::Path::new(&full).exists() {
+                return Some(full);
+            }
+            continue;
+        }
+        if let Ok(path) = std::env::var("PATH") {
+            if let Some(hit) = std::env::split_paths(&path)
+                .map(|d| d.join(&full))
+                .find(|p| p.exists())
+            {
+                return Some(hit.to_string_lossy().into_owned());
+            }
+        }
+    }
+    None
 }
