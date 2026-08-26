@@ -43,6 +43,8 @@ banner, mounts its filesystems, reports how much RAM it's using, and drops you a
 | Path | What it is |
 |---|---|
 | `crates/starx-init/` | **The first program that runs.** See below. |
+| `crates/starx-compositor/` | The Wayland server: windows, input, wallpaper. |
+| `crates/starx-shell/` | The bar, as a layer-shell client of the compositor. |
 | `scripts/` | Build and run scripts. You mostly just run these. |
 | `kernel/` | The Linux kernel source + the compiled engine. Downloaded, not written by you. |
 | `build/` | Output. Throwaway — safe to delete anytime. |
@@ -69,15 +71,27 @@ That's a real init system. It's about 120 lines.
 
 ---
 
+## Seeing the desktop without running it
+
+Both halves render to a PNG, so you can review them from a plain shell:
+
+```sh
+./scripts/run-compositor.sh                     # the real thing
+starx-compositor --wallpaper-snapshot wp.png 1920 1080
+starx-shell --snapshot bar.png 3                # 3 = magnification
+```
+
+---
+
 ## Where this goes next
 
 - **M1 — done.** Boots to your own PID 1 and a shell. First boot 2026-07-29: 42.6 MB at init,
   kernel 6.12.0, `ps` confirms `/init` is PID 1.
 - **M2 — you are here.** A compositor: talks to the GPU, draws a solid color, reads your mouse
   and keyboard.
-- **M3** — Window management. Run Firefox on it.
+- **M3 — mostly.** Real Wayland clients, focus, raise, move, resize, maximize, close.
 - **M4** — The look. Blur, rounded corners, shadows, animation. The green/blue glass.
-- **M5** — Desktop shell: panel, launcher, notifications.
+- **M5 — started.** The bar: launchers, live window list, clock, CPU and RAM.
 - **M6** — Real hardware. Audio, wifi, sleep/resume.
 
 M2 is the big jump and where it starts feeling like an OS.

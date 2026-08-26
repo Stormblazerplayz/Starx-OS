@@ -1,84 +1,132 @@
 # Starx — design spec
 
-**Liquid glass. Floating. Minimalist.**
+**Charcoal ground. Gradient capsules. A floating bar.**
 
-Visual reference: <https://claude.ai/code/artifact/73edf0e5-db31-44a5-a43a-5ecfd47d81f7>
+Preview either half without a running compositor:
 
-This is not a skin applied at the end. It dictates compositor architecture, so it is written
-down before M2 rather than after.
+```sh
+starx-compositor --wallpaper-snapshot wallpaper.png 1920 1080
+starx-shell --snapshot bar.png 3          # 3 = magnification
+```
 
----
-
-## The three words, as engineering constraints
-
-**Liquid glass** — every floating surface samples what is behind it, blurs it, and boosts its
-saturation. This is the constraint that shapes everything: a compositor cannot simply blit
-surfaces front-to-back. It must render the scene beneath each translucent surface to an
-offscreen texture first.
-
-**Floating** — windows are free-positioned and cast shadows. Starx is a *floating* window
-manager, not a tiling one. Nothing ever touches a screen edge; there is always a gap.
-
-**Minimalist** — no chrome that isn't load-bearing. No title bar gradients, no bevels beyond
-the single specular edge, no icon labels where the icon is unambiguous. Restraint is the
-default; every added element has to justify itself.
+Both write a PNG. Every visual fault fixed so far was found this way rather than
+by squinting at a screenshot.
 
 ---
 
-## Tokens
+## History
+
+The first spec called for teal/aqua liquid glass, and the first implementation
+hand-painted the shell into CPU textures — signed-distance-field glyphs and a
+5×7 bitmap font. That was a quality ceiling, not a quality gap: real desktops
+render their shells with real fonts and a real vector rasteriser.
+
+The palette below replaces the teal one. The architecture below replaces the
+hand-painted one.
+
+---
+
+## Palette
 
 | Token | Value | Applies to |
 |---|---|---|
-| `accent.aqua` | `#4FE3C1` | Active state, focus ring, primary action |
-| `accent.blue` | `#3D9BE9` | Secondary, gradient partner |
-| `glass.tint` | white @ 7% | Every floating surface |
-| `glass.blur` | 28px | Backdrop Gaussian radius |
-| `glass.saturate` | 180% | Backdrop colour boost |
-| `edge.specular` | white @ 26% | Top border only |
-| `edge.hairline` | white @ 10% | Left, right, bottom borders |
-| `radius.window` | 18px | Top-level windows |
-| `radius.panel` | 16px | Docks, panels, popovers |
-| `radius.control` | 10px | Buttons, icons, chips |
-| `shadow.cast` | `0 24px 60px -18px` @ 55% | The float |
-| `shadow.contact` | `0 2px 8px` @ 22% | Grounds the float |
-| `motion.snap` | 240ms `cubic-bezier(.2, 0, 0, 1)` | Open, close, focus change |
-| `gap.edge` | 24px minimum | Nothing touches a screen edge |
+| `ground` | `#1E1F28` | Wallpaper base, faintly blue charcoal |
+| `panel` | `#12131C` @ 88% | The bar |
+| `violet` | `#8B5CF6` | Capsules, Files launcher |
+| `indigo` | `#6366F1` | Capsule gradient partner |
+| `sky` | `#5AA5EC` | Capsules, focused window chip |
+| `cyan` | `#0EA5E9` | Capsules, Terminal launcher |
+| `blue` | `#2563EB` | Capsules, Browser launcher |
+| `magenta` | `#D946EF` | Capsules, Calculator launcher |
+| `pink` | `#E879F9` | Capsules |
+| `lavender` | `#C4B5FD` | Capsules, Editor launcher |
 
-Ground: `#04120F` — a teal-biased near-black, not neutral grey. Wallpaper runs
-`#062E2B` → `#0A1F3D`.
+Text is `#ECEEF6` primary, `#A8B0C8` secondary, `#96A2B6` tertiary.
+
+## Geometry
+
+| Token | Value |
+|---|---|
+| `bar.height` | 46px |
+| `bar.margin` | 14px from the screen edge — it floats |
+| `radius.bar` | 15px |
+| `radius.tile` | 9px |
+| `radius.window` | 18px |
+| `tile` | 32px, 6px apart |
+| `chip.height` | 30px |
+| `section.gap` | 12px, with a 1px divider centred in it |
+| `shadow.cast` | `0 24px 60px -18px` @ 55% |
+| `shadow.contact` | `0 2px 8px` @ 22% |
+
+**Edges.** The specular highlight is a vertical gradient *on the border stroke*
+(64 → 22 → 12 alpha, top to bottom), not a separate highlight bar. A straight
+bar cannot follow a rounded corner and leaves a visible notch where it stops.
+
+**Shadows are analytic.** The distance to a rounded rectangle has a closed form,
+so softness is a smoothstep over that distance — no blur pass. Two layers: one
+shadow reads as pasted-on, two read as floating.
 
 ---
 
-## The glass material, in order
+## Architecture
 
-Four effects stacked. Drop any one and it reads as flat transparency rather than glass.
+Starx is two programs, and the split is the point.
 
-1. **Backdrop sample + blur.** Capture everything beneath the surface, downsample, two-pass
-   separable Gaussian at 28px.
-2. **Saturation boost.** Push the blurred result to 180%. Most imitations skip this — real
-   glass concentrates colour, it doesn't just fog it. This single step does the most work.
-3. **Specular top edge.** One-pixel highlight on the upper border, brighter than the sides.
-   Reads as a bevel catching light from above.
-4. **Two shadows.** A wide soft cast shadow plus a tight contact shadow. One shadow reads as
-   pasted-on; two reads as floating.
+**`starx-compositor`** owns the hardware and the windows: Wayland server,
+window management, input routing, the wallpaper, and window shadows. It
+implements `wlr-layer-shell` so shells can anchor to screen edges and reserve
+space, and `ext-foreign-toplevel-list-v1` so they can see what is open.
+
+**`starx-shell`** is a layer-shell *client*. It draws with `tiny-skia` (real
+antialiased vector paths and gradients) and `fontdue` (real glyph
+rasterisation) — both pure Rust, so the shell installs with cargo alone and
+needs no system graphics or text stack. Restyling it does not mean recompiling
+the compositor.
+
+One `Layout` drives both painting and hit testing, so a tile can never be drawn
+somewhere the click handler is not looking.
+
+### The control socket
+
+`ext-foreign-toplevel-list` is deliberately read-only: it can name a window but
+not raise one, and Smithay does not implement the wlr management protocol that
+can. So the two halves share a private datagram socket, keyed by the Wayland
+socket name — a shell always reaches the compositor that spawned it, even with
+several instances running.
+
+- Shell → compositor: `focus <id>`, `close <id>`
+- Compositor → shell: `focused <id>`, sent only on change
+
+The shell binds its own address as well as connecting, so one socket carries
+both directions and the compositor learns where to reply from the first message.
+
+**This is a stopgap.** It goes the moment a standard protocol covers it.
 
 ---
 
-## Consequences for the compositor
+## What is real, and what is not
 
-Decisions that follow from the above, and that are expensive to retrofit:
+Everything the bar displays is measured. Launchers spawn actual processes. The
+clock reads `localtime_r`, so it is the machine's timezone rather than UTC. CPU
+comes from differencing `/proc/stat` jiffies between samples; memory from
+`/proc/meminfo` `MemAvailable`, which is the honest figure — `MemFree` alone
+ignores reclaimable cache and badly overstates usage.
 
-- **The renderer is a graph, not a loop.** Offscreen render targets and multi-pass shaders are
-  required from the first commit. A simple front-to-back surface blitter cannot be extended
-  into this later without a rewrite.
-- **Damage tracking gets harder.** Moving a glass window invalidates everything visible
-  *behind* it, not just the window's own rect. Naive damage regions will cause visible tearing
-  or force full-screen redraws that waste the GPU.
-- **Blur radius is resolution-dependent.** 28px at 1080p is not 28px at 4K. Scale the radius
-  with output scale factor or the effect changes character between displays.
-- **The wallpaper is functional.** Glass needs something worth refracting. A flat colour makes
-  the whole material invisible. The gradient plus light-leak in the reference is the minimum.
-- **Budget: ~3ms/frame.** At 60fps with three overlapping glass surfaces on the Arc A580.
-  Measure this at M4, not after.
+**There is no battery, wifi, or bluetooth indicator, on purpose.** Starx
+currently runs nested under WSLg, which has no battery and virtualised
+networking. Those readings would be invented, and a bar that displays a number
+it did not measure is worse than one that omits it. They arrive with the
+DRM/KMS backend, reading `/sys/class/power_supply` and friends.
 
-This is the most demanding part of Starx. It is also the entire point of it.
+---
+
+## Still open
+
+- **Rounded window corners.** Needs a custom `RenderElement` drawing through
+  `GlesFrame::render_texture_from_to` with a custom `GlesTexProgram`; there is
+  no element-level shader hook in Smithay.
+- **Backdrop blur.** The M2 wgpu render graph (`renderer.rs`, `shaders.wgsl`)
+  is parked out of the module tree, awaiting reintegration as a GLES pass.
+- **Server-side decorations**, so every app gets consistent chrome rather than
+  drawing its own or none.
+- **Real hardware** — the DRM/KMS backend, and with it the hardware indicators.

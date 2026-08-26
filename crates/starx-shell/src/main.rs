@@ -178,6 +178,17 @@ fn main() {
     }
 }
 
+/// Magnification for --snapshot, from the optional third argument.
+fn args_scale() -> u32 {
+    let args: Vec<String> = std::env::args().collect();
+    args.iter()
+        .position(|a| a == "--snapshot")
+        .and_then(|i| args.get(i + 2))
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(1)
+        .clamp(1, 8)
+}
+
 /// Render one representative frame to a PNG, with stand-in windows so the
 /// window-chip styling is visible too.
 fn snapshot(path: &str) {
@@ -202,6 +213,28 @@ fn snapshot(path: &str) {
     // impossible to judge, so composite it over the wallpaper charcoal.
     pm.fill(tiny_skia::Color::from_rgba8(30, 31, 41, 255));
     render::draw(&mut pm, &mut text, &layout, &stats, &clock, &date, &wins, None);
+
+    // Optional integer magnification, nearest-neighbour: shows exactly the
+    // pixels the user sees, just large enough to judge 32px icon detail.
+    let scale: u32 = args_scale();
+    if scale > 1 {
+        let (sw, sh) = (pm.width() * scale, pm.height() * scale);
+        let mut big = Pixmap::new(sw, sh).expect("pixmap");
+        {
+            let src = pm.data().to_vec();
+            let (w0, h0) = (pm.width(), pm.height());
+            let dst = big.data_mut();
+            for y in 0..sh {
+                for x in 0..sw {
+                    let (sx, sy) = (x / scale, y / scale);
+                    let si = (((sy.min(h0 - 1)) * w0 + sx.min(w0 - 1)) * 4) as usize;
+                    let di = ((y * sw + x) * 4) as usize;
+                    dst[di..di + 4].copy_from_slice(&src[si..si + 4]);
+                }
+            }
+        }
+        pm = big;
+    }
 
     match pm.save_png(path) {
         Ok(()) => println!("[shell] wrote {path} ({w}x{})", render::H as u32),

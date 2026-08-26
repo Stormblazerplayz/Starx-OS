@@ -318,24 +318,34 @@ pub fn draw(
 
     let bar = Rect::from_xywh(0.0, 0.0, layout.width, H).unwrap();
 
-    // Panel: charcoal glass with a lit top edge.
+    // Panel: charcoal glass, with the border itself carrying the specular
+    // falloff. A separate straight highlight bar cannot follow the corner
+    // curve and leaves a notch where it stops.
     if let Some(p) = round_rect(bar, RADIUS) {
         fill(pm, &p, &solid(Color::from_rgba8(18, 19, 28, 224)));
-        let mut edge = solid(Color::from_rgba8(255, 255, 255, 30));
+
+        let mut edge = Paint::default();
         edge.anti_alias = true;
+        if let Some(sh) = LinearGradient::new(
+            Point::from_xy(0.0, 0.0),
+            Point::from_xy(0.0, H),
+            vec![
+                GradientStop::new(0.0, Color::from_rgba8(255, 255, 255, 64)),
+                GradientStop::new(0.45, Color::from_rgba8(255, 255, 255, 22)),
+                GradientStop::new(1.0, Color::from_rgba8(255, 255, 255, 12)),
+            ],
+            SpreadMode::Pad,
+            Transform::identity(),
+        ) {
+            edge.shader = sh;
+        }
         pm.stroke_path(
             &p,
             &edge,
-            &Stroke { width: 1.0, ..Default::default() },
+            &Stroke { width: 1.2, ..Default::default() },
             Transform::identity(),
             None,
         );
-    }
-    // Specular: a brighter hairline along the top only.
-    if let Some(top) = Rect::from_xywh(RADIUS, 0.5, layout.width - RADIUS * 2.0, 1.0)
-        .and_then(|r| round_rect(r, 0.5))
-    {
-        fill(pm, &top, &solid(Color::from_rgba8(255, 255, 255, 58)));
     }
 
     // Section dividers.
