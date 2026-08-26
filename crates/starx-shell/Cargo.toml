@@ -1,0 +1,24 @@
+[package]
+name = "starx-shell"
+description = "Starx shell — the bar, as a layer-shell client"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+# Wayland client side: registry, layer shell, shm, seat/pointer.
+smithay-client-toolkit = "0.21"
+wayland-client = "0.31"
+
+# Real antialiased vector rendering — paths, gradients, clipping — in pure
+# Rust, so the shell needs no system graphics libraries.
+tiny-skia = "0.11"
+
+# Glyph rasterisation. Pure Rust, loads any TTF on the system.
+fontdue = "0.9"
+
+libc = "0.2"
+
+[[bin]]
+name = "starx-shell"
+path = "src/main.rs"

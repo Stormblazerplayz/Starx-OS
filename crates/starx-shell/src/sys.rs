@@ -1,0 +1,109 @@
+//! Real system readings and the clock.
+//!
+//! Everything here comes from the kernel. Nothing is invented — a bar that
+//! displays a number it did not measure is worse than one that omits it.
+
+use std::fmt::Write as _;
+
+/// CPU busy/total jiffies, for differencing between samples.
+#[derive(Clone, Copy, Default)]
+struct CpuSample {
+    busy: u64,
+    total: u64,
+}
+
+fn read_cpu() -> Option<CpuSample> {
+    let stat = std::fs::read_to_string("/proc/stat").ok()?;
+    let line = stat.lines().next()?;
+    let mut fields = line.split_whitespace();
+    if fields.next()? != "cpu" {
+        return None;
+    }
+    let vals: Vec<u64> = fields.filter_map(|v| v.parse().ok()).collect();
+    if vals.len() < 4 {
+        return None;
+    }
+    let total: u64 = vals.iter().sum();
+    // Fields 3 and 4 are idle and iowait; everything else is work.
+    let idle = vals[3] + vals.get(4).copied().unwrap_or(0);
+    Some(CpuSample { busy: total.saturating_sub(idle), total })
+}
+
+pub struct Stats {
+    pub cpu_pct: f32,
+    pub mem_used_gb: f32,
+    pub mem_total_gb: f32,
+    prev: CpuSample,
+}
+
+impl Stats {
+    pub fn new() -> Self {
+        Self {
+            cpu_pct: 0.0,
+            mem_used_gb: 0.0,
+            mem_total_gb: 0.0,
+            prev: read_cpu().unwrap_or_default(),
+        }
+    }
+
+    pub fn refresh(&mut self) {
+        if let Some(now) = read_cpu() {
+            let dt = now.total.saturating_sub(self.prev.total);
+            let db = now.busy.saturating_sub(self.prev.busy);
+            if dt > 0 {
+                self.cpu_pct = (db as f32 / dt as f32 * 100.0).clamp(0.0, 100.0);
+            }
+            self.prev = now;
+        }
+
+        if let Ok(mi) = std::fs::read_to_string("/proc/meminfo") {
+            let field = |name: &str| -> Option<f32> {
+                mi.lines()
+                    .find(|l| l.starts_with(name))?
+                    .split_whitespace()
+                    .nth(1)?
+                    .parse::<f32>()
+                    .ok()
+                    .map(|kb| kb / 1024.0 / 1024.0)
+            };
+            // MemAvailable is the honest figure — MemFree alone ignores
+            // reclaimable cache and badly overstates usage.
+            if let (Some(total), Some(avail)) = (field("MemTotal:"), field("MemAvailable:")) {
+                self.mem_total_gb = total;
+                self.mem_used_gb = (total - avail).max(0.0);
+            }
+        }
+    }
+
+    pub fn cpu_label(&self) -> String {
+        let mut s = String::new();
+        let _ = write!(s, "CPU {:.0}%", self.cpu_pct);
+        s
+    }
+
+    pub fn mem_label(&self) -> String {
+        let mut s = String::new();
+        let _ = write!(s, "RAM {:.1}G", self.mem_used_gb);
+        s
+    }
+}
+
+/// Local time as `("HH:MM:SS", "YYYY/MM/DD")`.
+///
+/// `localtime_r` rather than plain `SystemTime`, so the displayed time is the
+/// machine's timezone and not UTC.
+pub fn clock() -> (String, String) {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as libc::time_t)
+        .unwrap_or(0);
+
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    unsafe { libc::localtime_r(&secs, &mut tm) };
+
+    let mut time = String::new();
+    let _ = write!(time, "{:02}:{:02}:{:02}", tm.tm_hour, tm.tm_min, tm.tm_sec);
+    let mut date = String::new();
+    let _ = write!(date, "{:04}/{:02}/{:02}", tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday);
+    (time, date)
+}

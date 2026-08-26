@@ -1,0 +1,394 @@
+//! starx-shell — the Starx bar.
+//!
+//! A Wayland client that anchors itself to the bottom of the screen with
+//! wlr-layer-shell and reserves space so maximised windows stop above it.
+//!
+//! It draws with tiny-skia (real antialiased vector paths and gradients) and
+//! fontdue (real glyph rasterisation), both pure Rust. That matters practically:
+//! the shell installs with cargo alone, needs no system graphics or text stack,
+//! and restyling it does not mean recompiling the compositor.
+
+use std::process::Command;
+use std::time::Instant;
+
+use smithay_client_toolkit::{
+    compositor::{CompositorHandler, CompositorState, FrameCallbackData},
+    delegate_dispatch2, delegate_registry,
+    output::{OutputHandler, OutputState},
+    registry::{ProvidesRegistryState, RegistryState},
+    registry_handlers,
+    seat::{
+        pointer::{PointerEvent, PointerEventKind, PointerHandler},
+        Capability, SeatHandler, SeatState,
+    },
+    shell::{
+        wlr_layer::{
+            Anchor, KeyboardInteractivity, Layer, LayerShell, LayerShellHandler, LayerSurface,
+            LayerSurfaceConfigure,
+        },
+        WaylandSurface,
+    },
+    shm::{slot::SlotPool, Shm, ShmHandler},
+};
+use tiny_skia::Pixmap;
+use wayland_client::{
+    globals::registry_queue_init,
+    protocol::{wl_output, wl_pointer, wl_seat, wl_shm, wl_surface},
+    Connection, QueueHandle,
+};
+
+mod render;
+mod sys;
+mod text;
+
+use render::{Layout, LAUNCHERS};
+use sys::Stats;
+use text::Text;
+
+/// Distance from the screen edge — the bar floats rather than sitting flush.
+const MARGIN: i32 = 14;
+
+struct Shell {
+    registry_state: RegistryState,
+    seat_state: SeatState,
+    output_state: OutputState,
+    shm: Shm,
+    pool: SlotPool,
+    layer: LayerSurface,
+    pointer: Option<wl_pointer::WlPointer>,
+
+    text: Text,
+    stats: Stats,
+
+    width: u32,
+    height: u32,
+    configured: bool,
+    exit: bool,
+
+    /// Cursor position within the bar, if it is over us.
+    cursor: Option<(f64, f64)>,
+    hover: Option<usize>,
+    /// Content signature — redraw only when what is displayed actually changes.
+    sig: String,
+    last_stats: Instant,
+}
+
+fn main() {
+    let conn = match Connection::connect_to_env() {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("[shell] no Wayland display: {e}");
+            std::process::exit(1);
+        }
+    };
+
+    let (globals, mut queue) = registry_queue_init(&conn).expect("registry");
+    let qh = queue.handle();
+
+    let compositor = CompositorState::bind(&globals, &qh).expect("wl_compositor");
+    let layer_shell = LayerShell::bind(&globals, &qh).expect("wlr-layer-shell not supported");
+    let shm = Shm::bind(&globals, &qh).expect("wl_shm");
+
+    let Some(text) = Text::new() else {
+        eprintln!("[shell] no usable font found");
+        std::process::exit(1);
+    };
+
+    let surface = compositor.create_surface(&qh);
+    let layer =
+        layer_shell.create_layer_surface(&qh, surface, Layer::Top, Some("starx-bar"), None);
+
+    // Anchored to the bottom only, so the compositor centres us horizontally.
+    layer.set_anchor(Anchor::BOTTOM);
+    layer.set_margin(0, 0, MARGIN, 0);
+    layer.set_keyboard_interactivity(KeyboardInteractivity::None);
+    layer.set_size(600, render::H as u32);
+    // Reserve the strip we occupy, so maximised windows stop above the bar.
+    layer.set_exclusive_zone(render::H as i32 + MARGIN);
+    layer.commit();
+
+    let pool = SlotPool::new(600 * render::H as usize * 4, &shm).expect("shm pool");
+
+    let mut shell = Shell {
+        registry_state: RegistryState::new(&globals),
+        seat_state: SeatState::new(&globals, &qh),
+        output_state: OutputState::new(&globals, &qh),
+        shm,
+        pool,
+        layer,
+        pointer: None,
+        text,
+        stats: Stats::new(),
+        width: 600,
+        height: render::H as u32,
+        configured: false,
+        exit: false,
+        cursor: None,
+        hover: None,
+        sig: String::new(),
+        last_stats: Instant::now(),
+    };
+    shell.stats.refresh();
+
+    println!("[shell] starx-shell up");
+    loop {
+        if queue.blocking_dispatch(&mut shell).is_err() || shell.exit {
+            break;
+        }
+    }
+}
+
+impl Shell {
+    fn spawn(&self, i: usize) {
+        let Some(l) = LAUNCHERS.get(i) else { return };
+        match Command::new(l.exec).args(l.args).spawn() {
+            Ok(_) => println!("[shell] launched {}", l.label),
+            // A launcher for an app that is not installed should say so, not die.
+            Err(e) => eprintln!("[shell] {} unavailable: {e}", l.label),
+        }
+    }
+
+    fn draw(&mut self, qh: &QueueHandle<Self>) {
+        // Stats are polled, not pushed; once a second is plenty.
+        if self.last_stats.elapsed().as_millis() >= 1000 {
+            self.stats.refresh();
+            self.last_stats = Instant::now();
+        }
+
+        let (clock, date) = sys::clock();
+        let layout = Layout::compute(&self.text, &self.stats, &clock, &date);
+        self.hover = self.cursor.and_then(|(x, y)| layout.hit(x, y));
+
+        let want_w = layout.width.ceil() as u32;
+        if want_w != self.width {
+            // Content changed width (the CPU chip grew a digit); ask for the
+            // new size and let the configure that follows drive the redraw.
+            self.width = want_w;
+            self.layer.set_size(want_w, self.height);
+            self.layer.commit();
+        }
+
+        let sig = format!("{clock}|{date}|{}|{:?}", self.stats.cpu_label(), self.hover);
+        if sig == self.sig {
+            // Nothing visible changed — keep the callback chain alive without
+            // repainting, so the clock still ticks next second.
+            let s = self.layer.wl_surface();
+            s.frame(qh, FrameCallbackData(s.clone()));
+            self.layer.commit();
+            return;
+        }
+        self.sig = sig;
+
+        let (w, h) = (self.width.max(1), self.height.max(1));
+        let stride = w as i32 * 4;
+        let Ok((buffer, canvas)) =
+            self.pool
+                .create_buffer(w as i32, h as i32, stride, wl_shm::Format::Argb8888)
+        else {
+            eprintln!("[shell] could not allocate buffer");
+            return;
+        };
+
+        let mut pm = Pixmap::new(w, h).expect("pixmap");
+        render::draw(&mut pm, &mut self.text, &layout, &self.stats, &clock, &date, self.hover);
+
+        // tiny-skia is premultiplied RGBA; wl_shm Argb8888 is premultiplied
+        // BGRA in memory on little-endian. Same alpha convention, swapped
+        // channels.
+        for (dst, src) in canvas.chunks_exact_mut(4).zip(pm.data().chunks_exact(4)) {
+            dst[0] = src[2];
+            dst[1] = src[1];
+            dst[2] = src[0];
+            dst[3] = src[3];
+        }
+
+        let surface = self.layer.wl_surface();
+        surface.damage_buffer(0, 0, w as i32, h as i32);
+        surface.frame(qh, FrameCallbackData(surface.clone()));
+        if let Err(e) = buffer.attach_to(surface) {
+            eprintln!("[shell] attach failed: {e}");
+            return;
+        }
+        self.layer.commit();
+    }
+}
+
+// ---------------------------------------------------------------- handlers
+
+impl CompositorHandler for Shell {
+    fn scale_factor_changed(
+        &mut self,
+        _c: &Connection,
+        _qh: &QueueHandle<Self>,
+        _s: &wl_surface::WlSurface,
+        _new: i32,
+    ) {
+    }
+
+    fn transform_changed(
+        &mut self,
+        _c: &Connection,
+        _qh: &QueueHandle<Self>,
+        _s: &wl_surface::WlSurface,
+        _t: wl_output::Transform,
+    ) {
+    }
+
+    fn frame(
+        &mut self,
+        _c: &Connection,
+        qh: &QueueHandle<Self>,
+        _s: &wl_surface::WlSurface,
+        _time: u32,
+    ) {
+        self.draw(qh);
+    }
+
+    fn surface_enter(
+        &mut self,
+        _c: &Connection,
+        _qh: &QueueHandle<Self>,
+        _s: &wl_surface::WlSurface,
+        _o: &wl_output::WlOutput,
+    ) {
+    }
+
+    fn surface_leave(
+        &mut self,
+        _c: &Connection,
+        _qh: &QueueHandle<Self>,
+        _s: &wl_surface::WlSurface,
+        _o: &wl_output::WlOutput,
+    ) {
+    }
+}
+
+impl LayerShellHandler for Shell {
+    fn closed(&mut self, _c: &Connection, _qh: &QueueHandle<Self>, _l: &LayerSurface) {
+        self.exit = true;
+    }
+
+    fn configure(
+        &mut self,
+        _c: &Connection,
+        qh: &QueueHandle<Self>,
+        _l: &LayerSurface,
+        configure: LayerSurfaceConfigure,
+        _serial: u32,
+    ) {
+        if configure.new_size.0 > 0 {
+            self.width = configure.new_size.0;
+        }
+        if configure.new_size.1 > 0 {
+            self.height = configure.new_size.1;
+        }
+        // Force a repaint: the signature is unchanged but the buffer is not.
+        self.sig.clear();
+        if !self.configured {
+            self.configured = true;
+        }
+        self.draw(qh);
+    }
+}
+
+impl PointerHandler for Shell {
+    fn pointer_frame(
+        &mut self,
+        _c: &Connection,
+        qh: &QueueHandle<Self>,
+        _p: &wl_pointer::WlPointer,
+        events: &[PointerEvent],
+    ) {
+        let mut clicked = None;
+        for e in events {
+            if &e.surface != self.layer.wl_surface() {
+                continue;
+            }
+            match e.kind {
+                PointerEventKind::Enter { .. } | PointerEventKind::Motion { .. } => {
+                    self.cursor = Some(e.position);
+                }
+                PointerEventKind::Leave { .. } => {
+                    self.cursor = None;
+                }
+                // Act on release, not press: it is the standard affordance, and
+                // it lets a mis-aimed press be cancelled by moving off the tile.
+                PointerEventKind::Release { button, .. } if button == 0x110 => {
+                    self.cursor = Some(e.position);
+                    clicked = self.hover;
+                }
+                _ => {}
+            }
+        }
+        if let Some(i) = clicked {
+            self.spawn(i);
+        }
+        // Hover changed the frame's contents, so repaint.
+        self.draw(qh);
+    }
+}
+
+impl SeatHandler for Shell {
+    fn seat_state(&mut self) -> &mut SeatState {
+        &mut self.seat_state
+    }
+
+    fn new_seat(&mut self, _c: &Connection, _qh: &QueueHandle<Self>, _s: wl_seat::WlSeat) {}
+
+    fn new_capability(
+        &mut self,
+        _c: &Connection,
+        qh: &QueueHandle<Self>,
+        seat: wl_seat::WlSeat,
+        capability: Capability,
+    ) {
+        if capability == Capability::Pointer && self.pointer.is_none() {
+            match self.seat_state.get_pointer(qh, &seat) {
+                Ok(p) => self.pointer = Some(p),
+                Err(e) => eprintln!("[shell] no pointer: {e}"),
+            }
+        }
+    }
+
+    fn remove_capability(
+        &mut self,
+        _c: &Connection,
+        _qh: &QueueHandle<Self>,
+        _s: wl_seat::WlSeat,
+        capability: Capability,
+    ) {
+        if capability == Capability::Pointer {
+            if let Some(p) = self.pointer.take() {
+                p.release();
+            }
+        }
+    }
+
+    fn remove_seat(&mut self, _c: &Connection, _qh: &QueueHandle<Self>, _s: wl_seat::WlSeat) {}
+}
+
+impl OutputHandler for Shell {
+    fn output_state(&mut self) -> &mut OutputState {
+        &mut self.output_state
+    }
+    fn new_output(&mut self, _c: &Connection, _qh: &QueueHandle<Self>, _o: wl_output::WlOutput) {}
+    fn update_output(&mut self, _c: &Connection, _qh: &QueueHandle<Self>, _o: wl_output::WlOutput) {}
+    fn output_destroyed(&mut self, _c: &Connection, _qh: &QueueHandle<Self>, _o: wl_output::WlOutput) {}
+}
+
+impl ShmHandler for Shell {
+    fn shm_state(&mut self) -> &mut Shm {
+        &mut self.shm
+    }
+}
+
+impl ProvidesRegistryState for Shell {
+    fn registry(&mut self) -> &mut RegistryState {
+        &mut self.registry_state
+    }
+    registry_handlers![OutputState, SeatState];
+}
+
+delegate_registry!(Shell);
+// 0.21 replaced the per-protocol delegate macros with one blanket impl.
+delegate_dispatch2!(Shell);

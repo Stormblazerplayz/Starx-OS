@@ -88,11 +88,8 @@ const GROUND: Color32F = Color32F::new(0.016, 0.071, 0.059, 1.0);
 
 const TERMINAL: &str = "foot";
 
-// The shell bar (waybar) and its Starx theme. Paths resolve because the
-// compositor is built from the repo on /mnt/c; both are one file, versioned.
-const BAR: &str = "waybar";
-const BAR_CONFIG: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../shell/waybar/config.jsonc");
-const BAR_STYLE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../shell/waybar/style.css");
+/// Starx own shell bar, built into the same target directory.
+const BAR: &str = "starx-shell";
 
 /// linux/input-event-codes.h
 const BTN_RIGHT: u32 = 0x111;
@@ -203,8 +200,17 @@ impl Starx {
         self.spawn(TERMINAL, &[]);
     }
 
+    /// Launch the shell. It lives beside us in the same target directory, so
+    /// resolve it relative to our own binary rather than trusting PATH.
     fn spawn_bar(&mut self) {
-        self.spawn(BAR, &["-c", BAR_CONFIG, "-s", BAR_STYLE]);
+        let sibling = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(|d| d.join(BAR)))
+            .filter(|p| p.exists());
+        match sibling {
+            Some(p) => self.spawn(&p.to_string_lossy(), &[]),
+            None => self.spawn(BAR, &[]),
+        }
     }
 
     /// Spawn a client against our socket. A missing binary is reported and
