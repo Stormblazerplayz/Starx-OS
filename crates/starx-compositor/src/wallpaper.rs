@@ -1,61 +1,141 @@
-//! Wallpaper texture, generated on the CPU.
+//! Wallpaper: gradient capsules on charcoal.
 //!
-//! DESIGN.md specifies a teal-to-navy field with two accent light leaks. Glass
-//! needs something worth refracting — a flat colour makes the material
-//! invisible — so this exists before any blur work does.
+//! Clusters of rounded pills in purple, magenta and blue crowd the four
+//! corners and run off the edges, leaving the centre clear so windows sit on a
+//! quiet ground.
 //!
-//! Generated small and stretched to the output. It is a smooth gradient with no
-//! high-frequency detail, so linear filtering hides the upscale completely and
-//! we avoid regenerating megabytes on every resize.
+//! Unlike a smooth gradient, capsule edges are high-frequency — upscaling a
+//! small texture would visibly soften them — so this renders at the output's
+//! own resolution and regenerates on resize. A capsule is just a line segment
+//! with a radius, so the whole thing is one distance function evaluated per
+//! pixel per shape.
 
-/// Source resolution. Small on purpose — see module docs.
-pub const W: i32 = 480;
-pub const H: i32 = 300;
+/// Charcoal ground, faintly blue.
+const BG: [f32; 3] = [0.118, 0.122, 0.157];
 
-// DESIGN.md palette.
-const DEEP_T: [f32; 3] = [0.024, 0.180, 0.169]; // #062E2B
-const DEEP_B: [f32; 3] = [0.039, 0.122, 0.239]; // #0A1F3D
-const AQUA: [f32; 3] = [0.310, 0.890, 0.757]; // #4FE3C1
-const BLUE: [f32; 3] = [0.239, 0.608, 0.914]; // #3D9BE9
+// Palette sampled from the reference.
+const VIOLET: [f32; 3] = [0.545, 0.361, 0.965];
+const INDIGO: [f32; 3] = [0.388, 0.400, 0.945];
+const SKY: [f32; 3] = [0.353, 0.647, 0.925];
+const CYAN: [f32; 3] = [0.055, 0.647, 0.914];
+const BLUE: [f32; 3] = [0.145, 0.388, 0.922];
+const DEEPBLUE: [f32; 3] = [0.114, 0.231, 0.800];
+const MAGENTA: [f32; 3] = [0.851, 0.275, 0.937];
+const PINK: [f32; 3] = [0.910, 0.475, 0.976];
+const LAVENDER: [f32; 3] = [0.769, 0.710, 0.992];
+const ORCHID: [f32; 3] = [0.663, 0.475, 0.933];
 
-fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
-    let t = ((x - edge0) / (edge1 - edge0)).clamp(0.0, 1.0);
+/// A pill: the segment a->b swept by `radius`, filled with a gradient running
+/// along its own axis. Coordinates are fractions of the shorter output edge, so
+/// the composition holds its proportions at any aspect ratio.
+struct Capsule {
+    a: (f32, f32),
+    b: (f32, f32),
+    radius: f32,
+    from: [f32; 3],
+    to: [f32; 3],
+}
+
+const fn cap(
+    a: (f32, f32),
+    b: (f32, f32),
+    radius: f32,
+    from: [f32; 3],
+    to: [f32; 3],
+) -> Capsule {
+    Capsule { a, b, radius, from, to }
+}
+
+/// Painted in order, so later entries sit on top.
+const SHAPES: &[Capsule] = &[
+    // ---- top left: violet to sky, running down-right at 45 degrees
+    cap((-0.14, -0.04), (0.28, 0.30), 0.105, VIOLET, SKY),
+    cap((0.04, -0.16), (0.46, 0.20), 0.088, ORCHID, SKY),
+    cap((-0.06, 0.10), (0.16, 0.28), 0.070, LAVENDER, INDIGO),
+    // ---- top right: rounder, magenta through orchid
+    cap((0.80, -0.14), (0.88, -0.02), 0.115, MAGENTA, ORCHID),
+    cap((1.02, -0.08), (1.16, 0.10), 0.135, PINK, ORCHID),
+    cap((0.94, 0.10), (1.04, 0.20), 0.098, LAVENDER, ORCHID),
+    cap((1.14, 0.16), (1.26, 0.30), 0.120, ORCHID, VIOLET),
+    // ---- bottom left: cyan through deep blue
+    cap((-0.16, 0.62), (0.06, 0.80), 0.098, CYAN, BLUE),
+    cap((-0.10, 0.86), (0.30, 1.16), 0.115, CYAN, BLUE),
+    cap((0.06, 0.80), (0.40, 1.06), 0.082, DEEPBLUE, BLUE),
+    cap((0.16, 1.00), (0.46, 1.22), 0.092, BLUE, SKY),
+    // ---- bottom right: lavender and pink, running up-right
+    cap((0.74, 1.10), (1.10, 0.80), 0.100, LAVENDER, PINK),
+    cap((0.90, 1.22), (1.24, 0.94), 0.112, ORCHID, LAVENDER),
+    cap((1.06, 1.06), (1.30, 0.86), 0.078, PINK, LAVENDER),
+    cap((0.98, 0.72), (1.22, 0.56), 0.070, LAVENDER, ORCHID),
+];
+
+fn smoothstep(e0: f32, e1: f32, x: f32) -> f32 {
+    let t = ((x - e0) / (e1 - e0)).clamp(0.0, 1.0);
     t * t * (3.0 - 2.0 * t)
 }
 
-/// Distance from a normalised point to a light-leak centre, aspect-corrected so
-/// the leaks stay round rather than stretching with the output.
-fn leak(u: f32, v: f32, cx: f32, cy: f32, radius: f32, aspect: f32) -> f32 {
-    let dx = (u - cx) * aspect;
-    let dy = v - cy;
-    let d = (dx * dx + dy * dy).sqrt();
-    let f = 1.0 - smoothstep(0.0, radius, d);
-    f * f // squared: a tighter core and a softer tail than linear falloff
+/// Distance to a capsule, plus how far along its axis the nearest point lies.
+/// The second value drives the gradient.
+fn sd_capsule(px: f32, py: f32, c: &Capsule) -> (f32, f32) {
+    let (pax, pay) = (px - c.a.0, py - c.a.1);
+    let (bax, bay) = (c.b.0 - c.a.0, c.b.1 - c.a.1);
+    let len2 = bax * bax + bay * bay;
+    let t = if len2 > 0.0 {
+        ((pax * bax + pay * bay) / len2).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let (dx, dy) = (pax - bax * t, pay - bay * t);
+    ((dx * dx + dy * dy).sqrt() - c.radius, t)
 }
 
-/// Returns the wallpaper as ARGB8888 — memory order B, G, R, A on little-endian,
-/// which is what `Fourcc::Argb8888` means to the renderer.
-pub fn generate() -> Vec<u8> {
-    let aspect = W as f32 / H as f32;
-    let mut buf = Vec::with_capacity((W * H * 4) as usize);
+/// Wallpaper at `w` x `h` as ARGB8888 — memory order B, G, R, A on
+/// little-endian, which is what `Fourcc::Argb8888` means to the renderer.
+pub fn generate(w: i32, h: i32) -> Vec<u8> {
+    let w = w.max(1);
+    let h = h.max(1);
 
-    for y in 0..H {
-        let v = y as f32 / (H - 1) as f32;
-        for x in 0..W {
-            let u = x as f32 / (W - 1) as f32;
+    // Normalise against the shorter edge so shapes stay round, then bias the
+    // long axis outward so corner clusters reach the corners on any aspect.
+    let unit = w.min(h) as f32;
+    let sx = w as f32 / unit;
+    let sy = h as f32 / unit;
 
-            // Diagonal base gradient, weighted so the teal holds the top-left.
-            let t = (u * 0.45 + v * 0.75).clamp(0.0, 1.0);
+    // One pixel, in normalised units — the antialiasing width.
+    let aa = 1.0 / unit;
+
+    let mut buf = Vec::with_capacity((w * h * 4) as usize);
+
+    for y in 0..h {
+        let v = (y as f32 + 0.5) / h as f32;
+        for x in 0..w {
+            let u = (x as f32 + 0.5) / w as f32;
+
+            // Shape space: normalised by the short edge, centred on the frame.
+            let px = (u - 0.5) * sx + 0.5;
+            let py = (v - 0.5) * sy + 0.5;
+
+            // Ground, with a gentle vignette toward the corners.
+            let dc = (((u - 0.5) * 1.15).powi(2) + (v - 0.5).powi(2)).sqrt();
             let mut rgb = [
-                DEEP_T[0] + (DEEP_B[0] - DEEP_T[0]) * t,
-                DEEP_T[1] + (DEEP_B[1] - DEEP_T[1]) * t,
-                DEEP_T[2] + (DEEP_B[2] - DEEP_T[2]) * t,
+                BG[0] * (1.0 - dc * 0.28),
+                BG[1] * (1.0 - dc * 0.28),
+                BG[2] * (1.0 - dc * 0.28),
             ];
 
-            let a = leak(u, v, 0.72, 0.18, 0.60, aspect) * 0.10;
-            let b = leak(u, v, 0.22, 0.82, 0.55, aspect) * 0.09;
-            for i in 0..3 {
-                rgb[i] += AQUA[i] * a + BLUE[i] * b;
+            for c in SHAPES {
+                let (d, t) = sd_capsule(px, py, c);
+                let cover = 1.0 - smoothstep(-aa, aa, d);
+                if cover <= 0.002 {
+                    continue;
+                }
+                // Ease the gradient so the midpoint reads as a blend rather
+                // than a hard handover between the two stops.
+                let g = t * t * (3.0 - 2.0 * t);
+                for i in 0..3 {
+                    let shape = c.from[i] + (c.to[i] - c.from[i]) * g;
+                    rgb[i] = rgb[i] * (1.0 - cover) + shape * cover;
+                }
             }
 
             let to8 = |c: f32| (c.clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
