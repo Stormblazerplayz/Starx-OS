@@ -9,6 +9,7 @@ license.workspace = true
 # Wayland client side: registry, layer shell, shm, seat/pointer.
 smithay-client-toolkit = "0.21"
 wayland-client = "0.31"
+wayland-protocols = { version = "0.32", features = ["client"] }
 
 # Real antialiased vector rendering — paths, gradients, clipping — in pure
 # Rust, so the shell needs no system graphics libraries.

@@ -1569,6 +1569,7 @@ dependencies = [
  "smithay-client-toolkit 0.21.1",
  "tiny-skia",
  "wayland-client",
+ "wayland-protocols",
 ]
 
 [[package]]

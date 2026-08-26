@@ -23,6 +23,13 @@ const RADIUS: f32 = 15.0;
 const TILE_RADIUS: f32 = 9.0;
 const CHIP_RADIUS: f32 = 9.0;
 
+/// What the cursor is over.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Target {
+    Launch(usize),
+    Window(usize),
+}
+
 #[derive(Clone, Copy)]
 pub struct Launcher {
     pub label: &'static str,
@@ -50,20 +57,47 @@ pub const LAUNCHERS: &[Launcher] = &[
     Launcher { label: "Calculator", exec: "gnome-calculator", args: &[], icon: Icon::Calculator, from: 0xf0abfc, to: 0xd946ef },
 ];
 
+/// An open window, as the shell sees it.
+pub struct WinEntry {
+    pub title: String,
+    pub focused: bool,
+}
+
 /// Computed positions for one frame's contents.
 pub struct Layout {
     pub width: f32,
     pub tiles: Vec<Rect>,
+    pub windows: Vec<Rect>,
+    div_x: Vec<f32>,
     cpu_chip: Rect,
     mem_chip: Rect,
     clock_chip: Rect,
 }
 
+/// Titles run long; a taskbar chip needs a recognisable prefix, not the whole
+/// string. Cut on a character boundary so multi-byte titles cannot panic.
+pub fn short_title(t: &str) -> String {
+    const MAX: usize = 16;
+    if t.chars().count() <= MAX {
+        return t.to_string();
+    }
+    let mut out: String = t.chars().take(MAX - 1).collect();
+    out.push('\u{2026}');
+    out
+}
+
 impl Layout {
-    pub fn compute(text: &Text, stats: &Stats, clock: &str, date: &str) -> Self {
+    pub fn compute(
+        text: &Text,
+        stats: &Stats,
+        clock: &str,
+        date: &str,
+        wins: &[WinEntry],
+    ) -> Self {
         let mut x = PAD;
         let tile_y = (H - TILE) * 0.5;
         let chip_y = (H - CHIP_H) * 0.5;
+        let mut div_x = Vec::new();
 
         let mut tiles = Vec::with_capacity(LAUNCHERS.len());
         for _ in LAUNCHERS {
@@ -71,7 +105,22 @@ impl Layout {
             x += TILE + TILE_GAP;
         }
         x -= TILE_GAP;
+
+        // Open windows, each a chip wide enough for its truncated title.
+        let mut windows = Vec::with_capacity(wins.len());
+        if !wins.is_empty() {
+            x += SECTION_GAP;
+            div_x.push(x - SECTION_GAP * 0.5);
+            for w in wins {
+                let label = short_title(&w.title);
+                let cw = text.width(&label, 12.0, false) + 34.0;
+                windows.push(Rect::from_xywh(x, chip_y, cw, CHIP_H).unwrap());
+                x += cw + 5.0;
+            }
+            x -= 5.0;
+        }
         x += SECTION_GAP;
+        div_x.push(x - SECTION_GAP * 0.5);
 
         let chip = |text: &Text, s: &str, x: f32| -> Rect {
             let w = text.width(s, 12.0, false) + 20.0;
@@ -89,14 +138,21 @@ impl Layout {
         let clock_chip = Rect::from_xywh(x, chip_y, cw.max(dw) + 22.0, CHIP_H).unwrap();
         x += clock_chip.width() + PAD;
 
-        Self { width: x, tiles, cpu_chip, mem_chip, clock_chip }
+        Self { width: x, tiles, windows, div_x, cpu_chip, mem_chip, clock_chip }
     }
 
-    /// Which launcher is at this point, if any.
-    pub fn hit(&self, x: f64, y: f64) -> Option<usize> {
-        self.tiles.iter().position(|r| {
-            x as f32 >= r.left() && x as f32 <= r.right() && y as f32 >= r.top() && y as f32 <= r.bottom()
-        })
+    /// What sits at this point, if anything.
+    pub fn hit(&self, x: f64, y: f64) -> Option<Target> {
+        let inside = |r: &Rect| {
+            x as f32 >= r.left()
+                && x as f32 <= r.right()
+                && y as f32 >= r.top()
+                && y as f32 <= r.bottom()
+        };
+        if let Some(i) = self.tiles.iter().position(inside) {
+            return Some(Target::Launch(i));
+        }
+        self.windows.iter().position(inside).map(Target::Window)
     }
 }
 
@@ -245,6 +301,7 @@ fn icon(pm: &mut Pixmap, r: Rect, which: Icon, color: Color) {
 
 // ------------------------------------------------------------------ drawing
 
+#[allow(clippy::too_many_arguments)]
 pub fn draw(
     pm: &mut Pixmap,
     text: &mut Text,
@@ -252,7 +309,8 @@ pub fn draw(
     stats: &Stats,
     clock: &str,
     date: &str,
-    hover: Option<usize>,
+    wins: &[WinEntry],
+    hover: Option<Target>,
 ) {
     pm.fill(Color::TRANSPARENT);
 
@@ -278,9 +336,16 @@ pub fn draw(
         fill(pm, &top, &solid(Color::from_rgba8(255, 255, 255, 58)));
     }
 
+    // Section dividers.
+    for dx in &layout.div_x {
+        if let Some(r) = Rect::from_xywh(*dx, 13.0, 1.0, H - 26.0) {
+            fill(pm, &round_rect(r, 0.5).unwrap(), &solid(Color::from_rgba8(255, 255, 255, 26)));
+        }
+    }
+
     // Launchers.
     for (i, (l, r)) in LAUNCHERS.iter().zip(&layout.tiles).enumerate() {
-        let lifted = if hover == Some(i) {
+        let lifted = if hover == Some(Target::Launch(i)) {
             Rect::from_xywh(r.left(), r.top() - 1.5, r.width(), r.height()).unwrap_or(*r)
         } else {
             *r
@@ -289,6 +354,47 @@ pub fn draw(
             fill(pm, &p, &gradient(lifted, l.from, l.to));
         }
         icon(pm, lifted, l.icon, Color::from_rgba8(12, 13, 20, 235));
+    }
+
+    // Open windows: a chip each, accented and brighter when focused, with a
+    // running underline so an unfocused window still reads as open.
+    for (i, (w, r)) in wins.iter().zip(&layout.windows).enumerate() {
+        let hot = hover == Some(Target::Window(i));
+        let bg = if w.focused {
+            Color::from_rgba8(96, 165, 250, if hot { 84 } else { 62 })
+        } else {
+            Color::from_rgba8(255, 255, 255, if hot { 34 } else { 16 })
+        };
+        if let Some(p) = round_rect(*r, CHIP_RADIUS) {
+            fill(pm, &p, &solid(bg));
+        }
+
+        let dot_c = Color::from_rgba8(96, 165, 250, 255);
+        if let Some(p) = round_rect(
+            Rect::from_xywh(r.left() + 10.0, r.top() + r.height() * 0.5 - 3.0, 6.0, 6.0).unwrap(),
+            3.0,
+        ) {
+            fill(
+                pm,
+                &p,
+                &solid(if w.focused { dot_c } else { Color::from_rgba8(140, 148, 172, 255) }),
+            );
+        }
+
+        let label = short_title(&w.title);
+        text.draw(
+            &mut pm.as_mut(),
+            &label,
+            r.left() + 24.0,
+            r.top() + 19.5,
+            12.0,
+            false,
+            if w.focused {
+                Color::from_rgba8(236, 240, 250, 255)
+            } else {
+                Color::from_rgba8(178, 185, 205, 255)
+            },
+        );
     }
 
     // Stat chips.

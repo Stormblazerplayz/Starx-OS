@@ -14,6 +14,7 @@ use std::time::Instant;
 use smithay_client_toolkit::{
     compositor::{CompositorHandler, CompositorState, FrameCallbackData},
     delegate_dispatch2, delegate_registry,
+    foreign_toplevel_list::{ForeignToplevelList, ForeignToplevelListHandler},
     output::{OutputHandler, OutputState},
     registry::{ProvidesRegistryState, RegistryState},
     registry_handlers,
@@ -41,7 +42,7 @@ mod render;
 mod sys;
 mod text;
 
-use render::{Layout, LAUNCHERS};
+use render::{Layout, Target, WinEntry, LAUNCHERS};
 use sys::Stats;
 use text::Text;
 
@@ -54,6 +55,7 @@ struct Shell {
     output_state: OutputState,
     shm: Shm,
     pool: SlotPool,
+    toplevels: ForeignToplevelList,
     layer: LayerSurface,
     pointer: Option<wl_pointer::WlPointer>,
 
@@ -67,7 +69,7 @@ struct Shell {
 
     /// Cursor position within the bar, if it is over us.
     cursor: Option<(f64, f64)>,
-    hover: Option<usize>,
+    hover: Option<Target>,
     /// Content signature — redraw only when what is displayed actually changes.
     sig: String,
     last_stats: Instant,
@@ -115,6 +117,7 @@ fn main() {
         output_state: OutputState::new(&globals, &qh),
         shm,
         pool,
+        toplevels: ForeignToplevelList::new(&globals, &qh),
         layer,
         pointer: None,
         text,
@@ -156,7 +159,23 @@ impl Shell {
         }
 
         let (clock, date) = sys::clock();
-        let layout = Layout::compute(&self.text, &self.stats, &clock, &date);
+
+        // The protocol lists toplevels but says nothing about focus, so every
+        // entry renders unfocused until Starx also speaks a activation
+        // protocol. Titles and open/closed are real.
+        let wins: Vec<WinEntry> = self
+            .toplevels
+            .toplevels()
+            .iter()
+            .filter_map(|t| self.toplevels.info(t))
+            .map(|i| WinEntry {
+                title: if i.title.is_empty() { i.app_id.clone() } else { i.title.clone() },
+                focused: false,
+            })
+            .filter(|w| !w.title.is_empty())
+            .collect();
+
+        let layout = Layout::compute(&self.text, &self.stats, &clock, &date, &wins);
         self.hover = self.cursor.and_then(|(x, y)| layout.hit(x, y));
 
         let want_w = layout.width.ceil() as u32;
@@ -168,7 +187,13 @@ impl Shell {
             self.layer.commit();
         }
 
-        let sig = format!("{clock}|{date}|{}|{:?}", self.stats.cpu_label(), self.hover);
+        let titles: Vec<&str> = wins.iter().map(|w| w.title.as_str()).collect();
+        let sig = format!(
+            "{clock}|{date}|{}|{:?}|{:?}",
+            self.stats.cpu_label(),
+            self.hover,
+            titles
+        );
         if sig == self.sig {
             // Nothing visible changed — keep the callback chain alive without
             // repainting, so the clock still ticks next second.
@@ -190,7 +215,16 @@ impl Shell {
         };
 
         let mut pm = Pixmap::new(w, h).expect("pixmap");
-        render::draw(&mut pm, &mut self.text, &layout, &self.stats, &clock, &date, self.hover);
+        render::draw(
+            &mut pm,
+            &mut self.text,
+            &layout,
+            &self.stats,
+            &clock,
+            &date,
+            &wins,
+            self.hover,
+        );
 
         // tiny-skia is premultiplied RGBA; wl_shm Argb8888 is premultiplied
         // BGRA in memory on little-endian. Same alpha convention, swapped
@@ -320,8 +354,12 @@ impl PointerHandler for Shell {
                 _ => {}
             }
         }
-        if let Some(i) = clicked {
-            self.spawn(i);
+        match clicked {
+            Some(Target::Launch(i)) => self.spawn(i),
+            // ext-foreign-toplevel-list is read-only: it can name a window but
+            // not raise one. Focusing from here needs an activation protocol.
+            Some(Target::Window(i)) => println!("[shell] window {i} clicked (focus not yet wired)"),
+            None => {}
         }
         // Hover changed the frame's contents, so repaint.
         self.draw(qh);
@@ -374,6 +412,42 @@ impl OutputHandler for Shell {
     fn new_output(&mut self, _c: &Connection, _qh: &QueueHandle<Self>, _o: wl_output::WlOutput) {}
     fn update_output(&mut self, _c: &Connection, _qh: &QueueHandle<Self>, _o: wl_output::WlOutput) {}
     fn output_destroyed(&mut self, _c: &Connection, _qh: &QueueHandle<Self>, _o: wl_output::WlOutput) {}
+}
+
+impl ForeignToplevelListHandler for Shell {
+    fn foreign_toplevel_list_state(&mut self) -> &mut ForeignToplevelList {
+        &mut self.toplevels
+    }
+
+    fn new_toplevel(
+        &mut self,
+        _c: &Connection,
+        qh: &QueueHandle<Self>,
+        _h: wayland_protocols::ext::foreign_toplevel_list::v1::client::ext_foreign_toplevel_handle_v1::ExtForeignToplevelHandleV1,
+    ) {
+        self.sig.clear();
+        self.draw(qh);
+    }
+
+    fn update_toplevel(
+        &mut self,
+        _c: &Connection,
+        qh: &QueueHandle<Self>,
+        _h: wayland_protocols::ext::foreign_toplevel_list::v1::client::ext_foreign_toplevel_handle_v1::ExtForeignToplevelHandleV1,
+    ) {
+        self.sig.clear();
+        self.draw(qh);
+    }
+
+    fn toplevel_closed(
+        &mut self,
+        _c: &Connection,
+        qh: &QueueHandle<Self>,
+        _h: wayland_protocols::ext::foreign_toplevel_list::v1::client::ext_foreign_toplevel_handle_v1::ExtForeignToplevelHandleV1,
+    ) {
+        self.sig.clear();
+        self.draw(qh);
+    }
 }
 
 impl ShmHandler for Shell {

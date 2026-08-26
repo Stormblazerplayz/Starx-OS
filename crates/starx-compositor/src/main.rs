@@ -46,6 +46,9 @@ use smithay::wayland::buffer::BufferHandler;
 use smithay::wayland::compositor::{
     with_states, CompositorClientState, CompositorHandler, CompositorState,
 };
+use smithay::wayland::foreign_toplevel_list::{
+    ForeignToplevelHandle, ForeignToplevelListHandler, ForeignToplevelListState,
+};
 use smithay::wayland::output::{OutputHandler, OutputManagerState};
 // Brings Window::wl_surface() into scope.
 use smithay::wayland::seat::WaylandFocus;
@@ -59,11 +62,12 @@ use smithay::wayland::shell::wlr_layer::{
 };
 use smithay::wayland::shell::xdg::{
     PopupSurface, PositionerState, ToplevelSurface, XdgShellHandler, XdgShellState,
+    XdgToplevelSurfaceData,
 };
 use smithay::wayland::shm::{ShmHandler, ShmState};
 use smithay::{
-    delegate_compositor, delegate_data_device, delegate_layer_shell, delegate_output,
-    delegate_seat, delegate_shm, delegate_xdg_shell,
+    delegate_compositor, delegate_data_device, delegate_foreign_toplevel_list,
+    delegate_layer_shell, delegate_output, delegate_seat, delegate_shm, delegate_xdg_shell,
 };
 
 mod shadow;
@@ -99,6 +103,14 @@ const SYM_RETURN: u32 = 0xff0d;
 const SYM_Q: u32 = 0x0071;
 const SYM_F: u32 = 0x0066;
 
+/// The window's entry in the published toplevel list, so the shell can show it.
+struct Published {
+    handle: ForeignToplevelHandle,
+    /// Last title we announced; re-sending an unchanged title every commit
+    /// would wake the shell for nothing.
+    title: std::cell::RefCell<String>,
+}
+
 /// Stable render-element id for a window's shadow.
 ///
 /// Lives in the window's UserDataMap so it survives across frames — a fresh Id
@@ -130,6 +142,7 @@ struct Starx {
     data_device_state: DataDeviceState,
     _output_manager_state: OutputManagerState,
     layer_shell_state: WlrLayerShellState,
+    foreign_toplevel_list: ForeignToplevelListState,
     seat: Seat<Self>,
 
     socket: String,
@@ -277,6 +290,27 @@ impl CompositorHandler for Starx {
             .cloned()
         {
             window.on_commit();
+
+            // Clients set their title after mapping, and change it as they run
+            // (a terminal reports its cwd), so the published entry follows it.
+            if let Some(pubd) = window.user_data().get::<Published>() {
+                let (title, app_id) = with_states(surface, |states| {
+                    let d = states.data_map.get::<XdgToplevelSurfaceData>();
+                    match d {
+                        Some(d) => {
+                            let g = d.lock().unwrap();
+                            (g.title.clone().unwrap_or_default(), g.app_id.clone().unwrap_or_default())
+                        }
+                        None => (String::new(), String::new()),
+                    }
+                });
+                if !title.is_empty() && *pubd.title.borrow() != title {
+                    pubd.handle.send_title(&title);
+                    pubd.handle.send_app_id(&app_id);
+                    pubd.handle.send_done();
+                    *pubd.title.borrow_mut() = title;
+                }
+            }
         }
     }
 }
@@ -297,6 +331,17 @@ impl XdgShellHandler for Starx {
         let pos = (60 + (n % 6) * 44, 50 + (n % 6) * 38);
 
         let window = Window::new_wayland_window(surface);
+
+        // Publish it so the shell can list it. Title and app_id arrive on a
+        // later commit, so seed with placeholders and correct them there.
+        let handle = self
+            .foreign_toplevel_list
+            .new_toplevel::<Starx>("", "");
+        window.user_data().insert_if_missing(|| Published {
+            handle,
+            title: std::cell::RefCell::new(String::new()),
+        });
+
         self.space.map_element(window.clone(), pos, true);
         println!("[starx] window mapped at {:?}", pos);
 
@@ -318,6 +363,9 @@ impl XdgShellHandler for Starx {
             .cloned();
 
         if let Some(window) = closing {
+            if let Some(pubd) = window.user_data().get::<Published>() {
+                pubd.handle.send_closed();
+            }
             self.space.unmap_elem(&window);
             println!("[starx] window closed");
         }
@@ -397,6 +445,12 @@ impl WlrLayerShellHandler for Starx {
     }
 }
 
+impl ForeignToplevelListHandler for Starx {
+    fn foreign_toplevel_list_state(&mut self) -> &mut ForeignToplevelListState {
+        &mut self.foreign_toplevel_list
+    }
+}
+
 impl OutputHandler for Starx {}
 
 impl SelectionHandler for Starx {
@@ -421,6 +475,7 @@ delegate_seat!(Starx);
 delegate_data_device!(Starx);
 delegate_output!(Starx);
 delegate_layer_shell!(Starx);
+delegate_foreign_toplevel_list!(Starx);
 
 #[derive(Default)]
 struct ClientState {
@@ -470,6 +525,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         data_device_state: DataDeviceState::new::<Starx>(&dh),
         _output_manager_state: OutputManagerState::new_with_xdg_output::<Starx>(&dh),
         layer_shell_state: WlrLayerShellState::new::<Starx>(&dh),
+        foreign_toplevel_list: ForeignToplevelListState::new::<Starx>(&dh),
         seat,
         socket: socket.clone(),
         space: Space::default(),
