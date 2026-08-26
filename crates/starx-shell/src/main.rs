@@ -57,9 +57,17 @@ const MARGIN: i32 = 14;
 fn connect_ctl() -> Option<UnixDatagram> {
     let display = std::env::var("WAYLAND_DISPLAY").ok()?;
     let dir = std::env::var("XDG_RUNTIME_DIR").unwrap_or_else(|_| "/tmp".into());
-    let path = std::path::Path::new(&dir).join(format!("{display}-ctl"));
-    let sock = UnixDatagram::unbound().ok()?;
-    sock.connect(&path).ok()?;
+    let base = std::path::Path::new(&dir);
+
+    // Bind our own address as well as connecting: the compositor replies to it
+    // with focus changes, so one socket carries both directions.
+    let mine = base.join(format!("{display}-shell"));
+    let _ = std::fs::remove_file(&mine);
+    let sock = UnixDatagram::bind(&mine).ok()?;
+    sock.set_nonblocking(true).ok()?;
+    sock.connect(base.join(format!("{display}-ctl"))).ok()?;
+    // Announce ourselves so the compositor learns where to send.
+    let _ = sock.send(b"hello -");
     Some(sock)
 }
 
@@ -71,6 +79,8 @@ struct Shell {
     pool: SlotPool,
     toplevels: ForeignToplevelList,
     ctl: Option<UnixDatagram>,
+    /// Identifier of the focused window, as reported by the compositor.
+    focused: String,
     layer: LayerSurface,
     pointer: Option<wl_pointer::WlPointer>,
 
@@ -134,6 +144,7 @@ fn main() {
         pool,
         toplevels: ForeignToplevelList::new(&globals, &qh),
         ctl: connect_ctl(),
+        focused: String::new(),
         layer,
         pointer: None,
         text,
@@ -190,6 +201,27 @@ impl Shell {
         }
     }
 
+    /// Read any focus updates the compositor has pushed. Returns true if the
+    /// focused window changed.
+    fn poll_focus(&mut self) -> bool {
+        let Some(ctl) = self.ctl.as_ref() else { return false };
+        let mut buf = [0u8; 256];
+        let mut changed = false;
+        while let Ok(n) = ctl.recv(&mut buf) {
+            if n == 0 {
+                break;
+            }
+            let msg = String::from_utf8_lossy(&buf[..n]).trim().to_string();
+            if let Some(id) = msg.strip_prefix("focused ") {
+                if self.focused != id {
+                    self.focused = id.to_string();
+                    changed = true;
+                }
+            }
+        }
+        changed
+    }
+
     fn draw(&mut self, qh: &QueueHandle<Self>) {
         // Stats are polled, not pushed; once a second is plenty.
         if self.last_stats.elapsed().as_millis() >= 1000 {
@@ -197,11 +229,11 @@ impl Shell {
             self.last_stats = Instant::now();
         }
 
+        self.poll_focus();
         let (clock, date) = sys::clock();
 
-        // The protocol lists toplevels but says nothing about focus, so every
-        // entry renders unfocused until Starx also speaks a activation
-        // protocol. Titles and open/closed are real.
+        // The protocol lists toplevels but says nothing about focus, so the
+        // compositor reports it separately over the control socket.
         let wins: Vec<WinEntry> = self
             .toplevels
             .toplevels()
@@ -209,8 +241,8 @@ impl Shell {
             .filter_map(|t| self.toplevels.info(t))
             .map(|i| WinEntry {
                 title: if i.title.is_empty() { i.app_id.clone() } else { i.title.clone() },
+                focused: !self.focused.is_empty() && i.identifier == self.focused,
                 id: i.identifier.clone(),
-                focused: false,
             })
             .filter(|w| !w.title.is_empty())
             .collect();
@@ -229,10 +261,11 @@ impl Shell {
 
         let titles: Vec<&str> = wins.iter().map(|w| w.title.as_str()).collect();
         let sig = format!(
-            "{clock}|{date}|{}|{:?}|{:?}",
+            "{clock}|{date}|{}|{:?}|{:?}|{}",
             self.stats.cpu_label(),
             self.hover,
-            titles
+            titles,
+            self.focused
         );
         if sig == self.sig {
             // Nothing visible changed — keep the callback chain alive without

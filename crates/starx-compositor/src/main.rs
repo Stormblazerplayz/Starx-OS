@@ -160,6 +160,10 @@ struct Starx {
 
     socket: String,
     ctl: Option<UnixDatagram>,
+    /// Address the shell bound, learned from its first message.
+    shell_addr: Option<std::os::unix::net::SocketAddr>,
+    /// Last focus we reported, so we only send on change.
+    reported_focus: String,
     space: Space<Window>,
     output: Output,
     pointer_loc: Point<f64, Logical>,
@@ -241,15 +245,24 @@ impl Starx {
         // Read everything pending first: acting on a command needs &mut self,
         // which cannot coexist with the borrow on self.ctl.
         let mut msgs: Vec<String> = Vec::new();
+        let mut peer = None;
         if let Some(ctl) = self.ctl.as_ref() {
             let mut buf = [0u8; 256];
             // WouldBlock is the normal empty case, not a failure.
-            while let Ok(n) = ctl.recv(&mut buf) {
+            while let Ok((n, addr)) = ctl.recv_from(&mut buf) {
                 if n == 0 {
                     break;
                 }
+                // The shell binds its own address; remember it so focus
+                // changes can be pushed back without a second socket.
+                if addr.as_pathname().is_some() {
+                    peer = Some(addr);
+                }
                 msgs.push(String::from_utf8_lossy(&buf[..n]).trim().to_string());
             }
+        }
+        if peer.is_some() {
+            self.shell_addr = peer;
         }
 
         for msg in msgs {
@@ -272,6 +285,36 @@ impl Starx {
                     }
                 }
                 _ => {}
+            }
+        }
+    }
+
+    /// Tell the shell which window holds keyboard focus, when it changes.
+    ///
+    /// Without this the bar can list windows but not show which is active,
+    /// which is half a taskbar.
+    fn report_focus(&mut self) {
+        let focused = self
+            .seat
+            .get_keyboard()
+            .and_then(|k| k.current_focus())
+            .and_then(|surface| {
+                self.space
+                    .elements()
+                    .find(|w| w.wl_surface().map(|s| *s == surface).unwrap_or(false))
+                    .and_then(|w| w.user_data().get::<Published>())
+                    .map(|p| p.handle.identifier())
+            })
+            .unwrap_or_default();
+
+        if focused == self.reported_focus {
+            return;
+        }
+        self.reported_focus = focused.clone();
+
+        if let (Some(ctl), Some(addr)) = (self.ctl.as_ref(), self.shell_addr.as_ref()) {
+            if let Some(path) = addr.as_pathname() {
+                let _ = ctl.send_to(format!("focused {focused}").as_bytes(), path);
             }
         }
     }
@@ -611,6 +654,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
         },
+        shell_addr: None,
+        reported_focus: String::new(),
         space: Space::default(),
         output: output.clone(),
         pointer_loc: (0.0, 0.0).into(),
@@ -847,6 +892,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
 
         state.drain_control();
+        state.report_focus();
         state.space.refresh();
         layer_map_for_output(&output).cleanup();
 
