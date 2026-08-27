@@ -1466,7 +1466,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
          [starx] Super+1..5 launch | Super+I settings | Alt+Tab cycle | Super+arrows snap"
     );
     state.spawn_bar();
-    state.spawn_terminal();
+    // No terminal at startup. That was here from when the desktop had nothing
+    // else in it and an empty screen looked like a failure to launch; there is
+    // a bar, a menu and a settings panel now, so an empty desktop is just an
+    // empty desktop. Super+Return, or the first tile in the bar.
 
     let mut clients = Vec::new();
     let start = std::time::Instant::now();

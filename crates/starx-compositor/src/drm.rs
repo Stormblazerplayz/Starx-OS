@@ -203,7 +203,10 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         state.socket, width, height
     );
     state.spawn_bar();
-    state.spawn_terminal();
+    // No terminal at startup. That was here from when the desktop had nothing
+    // else in it and an empty screen looked like a failure to launch; there is
+    // a bar, a menu and a settings panel now, so an empty desktop is just an
+    // empty desktop. Super+Return, or the first tile in the bar.
 
     let mut data = Data {
         starx: state,
