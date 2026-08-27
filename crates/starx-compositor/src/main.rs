@@ -242,6 +242,15 @@ struct Starx {
 }
 
 impl Starx {
+    /// The window backing a toplevel, for the requests that arrive as protocol
+    /// objects rather than as input.
+    fn window_for(&self, surface: &ToplevelSurface) -> Option<Window> {
+        self.space
+            .elements()
+            .find(|w| w.toplevel().map(|t| t == surface).unwrap_or(false))
+            .cloned()
+    }
+
     fn window_under(&self, point: Point<f64, Logical>) -> Option<(Window, Point<i32, Logical>)> {
         self.space
             .element_under(point)
@@ -598,6 +607,90 @@ impl XdgShellHandler for Starx {
             let target = next.and_then(|w| w.wl_surface().map(|s| s.into_owned()));
             kb.set_focus(self, target, SERIAL_COUNTER.next_serial());
         }
+    }
+
+    /// A window asking to be dragged.
+    ///
+    /// This is what happens when someone drags a titlebar: the client does not
+    /// move itself, it asks the compositor to take over the pointer and move it.
+    /// Leaving this unimplemented — which it was — meant every titlebar in
+    /// Starx was inert, and the only way to move a window was Super+drag, which
+    /// nobody would guess.
+    fn move_request(&mut self, surface: ToplevelSurface, _seat: wl_seat::WlSeat, _serial: Serial) {
+        let Some(window) = self.window_for(&surface) else { return };
+        let Some(loc) = self.space.element_location(&window) else { return };
+        self.space.raise_element(&window, true);
+        // The grab offset, so the window keeps its position under the pointer
+        // rather than jumping its corner to the cursor.
+        self.drag = Some(Drag::Move(window, self.pointer_loc - loc.to_f64()));
+    }
+
+    /// A window asking to be resized, from whichever edge was grabbed.
+    fn resize_request(
+        &mut self,
+        surface: ToplevelSurface,
+        _seat: wl_seat::WlSeat,
+        _serial: Serial,
+        _edges: xdg_toplevel::ResizeEdge,
+    ) {
+        let Some(window) = self.window_for(&surface) else { return };
+        let size = window.geometry().size;
+        self.space.raise_element(&window, true);
+        // Only the bottom-right behaviour, whichever edge was actually grabbed:
+        // resizing from the top or left has to move the window as it resizes,
+        // and getting that half-right looks worse than being consistent.
+        self.drag = Some(Drag::Resize(window, (size.w, size.h), self.pointer_loc));
+    }
+
+    /// The maximise button.
+    fn maximize_request(&mut self, surface: ToplevelSurface) {
+        let Some(window) = self.window_for(&surface) else { return };
+        // The area the bar has not reserved, which is what maximised means here.
+        let zone = layer_map_for_output(&self.output).non_exclusive_zone();
+        surface.with_pending_state(|state| {
+            state.states.set(xdg_toplevel::State::Maximized);
+            state.size = Some(zone.size);
+        });
+        surface.send_pending_configure();
+        self.space.map_element(window, zone.loc, true);
+    }
+
+    fn unmaximize_request(&mut self, surface: ToplevelSurface) {
+        surface.with_pending_state(|state| {
+            state.states.unset(xdg_toplevel::State::Maximized);
+            // Size back to None hands sizing to the client, which restores
+            // whatever it was before it was maximised.
+            state.size = None;
+        });
+        surface.send_pending_configure();
+    }
+
+    /// Fullscreen is maximise without the bar's reservation.
+    fn fullscreen_request(
+        &mut self,
+        surface: ToplevelSurface,
+        _output: Option<wl_output::WlOutput>,
+    ) {
+        let Some(window) = self.window_for(&surface) else { return };
+        let size = self
+            .output
+            .current_mode()
+            .map(|m| m.size.to_logical(1))
+            .unwrap_or_default();
+        surface.with_pending_state(|state| {
+            state.states.set(xdg_toplevel::State::Fullscreen);
+            state.size = Some(size);
+        });
+        surface.send_pending_configure();
+        self.space.map_element(window, (0, 0), true);
+    }
+
+    fn unfullscreen_request(&mut self, surface: ToplevelSurface) {
+        surface.with_pending_state(|state| {
+            state.states.unset(xdg_toplevel::State::Fullscreen);
+            state.size = None;
+        });
+        surface.send_pending_configure();
     }
 
     fn new_popup(&mut self, _surface: PopupSurface, _positioner: PositionerState) {}
