@@ -62,6 +62,11 @@ const MARGIN: i32 = 14;
 
 /// How long a panel takes to appear, and how far it travels doing it.
 const OPEN_MS: f32 = 150.0;
+/// Closing is quicker than opening. A panel on its way out is not information
+/// any more, and waiting for it reads as lag rather than as polish.
+const CLOSE_MS: f32 = 110.0;
+/// How long a tile takes to light up under the pointer.
+const HOVER_MS: f32 = 110.0;
 const OPEN_RISE: f32 = 14.0;
 
 /// Ease-out cubic: fast at the start, settling at the end. A linear fade reads
@@ -69,6 +74,30 @@ const OPEN_RISE: f32 = 14.0;
 fn ease_out(t: f32) -> f32 {
     let t = t.clamp(0.0, 1.0);
     1.0 - (1.0 - t).powi(3)
+}
+
+/// A multiplier on every duration in the shell, from STARX_ANIM — the same
+/// variable the compositor reads, so one setting slows the whole desktop down.
+/// Above 1 to tune or record; 0 to turn motion off.
+fn anim_speed() -> f32 {
+    use std::sync::OnceLock;
+    static SPEED: OnceLock<f32> = OnceLock::new();
+    *SPEED.get_or_init(|| {
+        std::env::var("STARX_ANIM")
+            .ok()
+            .and_then(|v| v.parse::<f32>().ok())
+            .filter(|v| *v >= 0.0)
+            .unwrap_or(1.0)
+    })
+}
+
+/// Progress through a span in milliseconds, honouring STARX_ANIM.
+fn phase(since: Instant, ms: f32) -> f32 {
+    let scaled = ms * anim_speed();
+    if scaled <= 0.0 {
+        return 1.0;
+    }
+    (since.elapsed().as_secs_f32() * 1000.0 / scaled).clamp(0.0, 1.0)
 }
 
 /// Copy a panel into its Wayland buffer, lifting and fading it as it opens.
@@ -151,6 +180,9 @@ struct Shell {
     scroll: usize,
     menu_cursor: Option<(f64, f64)>,
     menu_hover: Option<menu::Hit>,
+    /// Recomputed each time the menu opens, and then fixed for as long as it
+    /// is up: a panel that resized itself mid-open would move under the cursor.
+    geom: menu::Geom,
     /// Read when the menu opens. Recent files and the places both come off the
     /// filesystem, and neither is worth a stat() every frame.
     places: Vec<(String, String)>,
@@ -193,6 +225,14 @@ struct Shell {
     /// Cursor position within the bar, if it is over us.
     cursor: Option<(f64, f64)>,
     hover: Option<Target>,
+    /// When the hover last changed, and what it moved off. Together these turn
+    /// a boolean into something that can be drawn part-way.
+    hover_since: Instant,
+    hover_prev: Option<Target>,
+    /// Set while a panel is playing its closing animation. The surface outlives
+    /// the decision to close it by exactly that long.
+    menu_closing: Option<Instant>,
+    settings_closing: Option<Instant>,
     /// Content signature — redraw only when what is displayed actually changes.
     sig: String,
     last_stats: Instant,
@@ -292,6 +332,7 @@ fn main() {
         scroll: 0,
         menu_cursor: None,
         menu_hover: None,
+        geom: menu::Geom::for_screen(1280, 800),
         places: Vec::new(),
         recents: Vec::new(),
         menu_opened: None,
@@ -315,6 +356,10 @@ fn main() {
         exit: false,
         cursor: None,
         hover: None,
+        hover_since: Instant::now(),
+        hover_prev: None,
+        menu_closing: None,
+        settings_closing: None,
         sig: String::new(),
         last_stats: Instant::now(),
     };
@@ -370,16 +415,19 @@ fn snapshot_menu(path: &str) {
     let query = "";
     let hits = apps::filter(&apps, query);
 
-    let mut pm = Pixmap::new(menu::W as u32, menu::H as u32).expect("pixmap");
+    // The snapshot targets a 1280x800 display, which is what the ISO runs at.
+    let g = menu::Geom::for_screen(1280, 800);
+    let mut pm = Pixmap::new(g.w as u32, g.h as u32).expect("pixmap");
     // Composited over the wallpaper charcoal: the menu is translucent, so its
     // contrast cannot be judged against transparency.
     pm.fill(tiny_skia::Color::from_rgba8(30, 31, 41, 255));
     let theme = settings::Theme::load();
     let (clock, date) = sys::clock(theme.clock24);
-    let pins = menu::pinned(&apps);
+    let pins = menu::pinned(&apps, g.pins());
     menu::draw(
         &mut pm,
         &mut text,
+        &g,
         &sys::user_name(),
         query,
         &hits,
@@ -387,7 +435,7 @@ fn snapshot_menu(path: &str) {
         0,
         &pins,
         &sys::places(),
-        &sys::recent_files(6),
+        &sys::recent_files(g.recents()),
         &clock,
         &date,
         theme.accent_color(),
@@ -440,7 +488,8 @@ fn snapshot(path: &str) {
     let available: Vec<bool> =
         LAUNCHERS.iter().map(|l| sys::resolve(l.execs).is_some()).collect();
     render::draw(
-        &mut pm, &mut text, &layout, &stats, &clock, &date, &wins, None, &available,
+        &mut pm, &mut text, &layout, &stats, &clock, &date, &wins,
+        render::Hover::default(), &available,
         settings::Theme::load().accent_color(),
     );
 
@@ -476,6 +525,34 @@ fn snapshot(path: &str) {
 }
 
 impl Shell {
+    /// The hover as something drawable: which target, and how far through.
+    fn hover_state(&self) -> render::Hover {
+        let t = ease_out(phase(self.hover_since, HOVER_MS));
+        render::Hover {
+            target: self.hover,
+            t,
+            leaving: self.hover_prev,
+            leaving_t: 1.0 - t,
+        }
+    }
+
+    /// Note a hover change so it can be animated rather than switched.
+    fn set_hover(&mut self, next: Option<Target>) {
+        if next != self.hover {
+            // Whatever was arriving becomes what is leaving, so a pointer
+            // sweeping along the bar hands off cleanly instead of snapping.
+            self.hover_prev = self.hover;
+            self.hover = next;
+            self.hover_since = Instant::now();
+        }
+    }
+
+    /// Whether a hover transition is still running.
+    fn hover_animating(&self) -> bool {
+        (self.hover.is_some() || self.hover_prev.is_some())
+            && phase(self.hover_since, HOVER_MS) < 1.0
+    }
+
     fn spawn(&self, i: usize) {
         let Some(l) = LAUNCHERS.get(i) else { return };
         let Some(Some(exec)) = self.resolved.get(i) else {
@@ -566,15 +643,21 @@ impl Shell {
 
     /// Open or close the application menu.
     fn toggle_menu(&mut self, qh: &QueueHandle<Self>) {
-        if self.menu.take().is_some() {
-            // Dropping the LayerSurface destroys it; nothing else to undo.
-            self.menu_ready = false;
-            self.query.clear();
-            self.sel = 0;
-            self.scroll = 0;
-            self.menu_cursor = None;
+        if self.menu.is_some() {
+            // Kept alive until the animation finishes; draw_menu destroys it.
+            if self.menu_closing.is_none() {
+                self.menu_closing = Some(Instant::now());
+                self.menu_cursor = None;
+                self.menu_hover = None;
+            }
             return;
         }
+
+        // Sized to the screen at the moment it opens. A display can change
+        // under a running session, and the panel that opens after that should
+        // be the right size for it.
+        let (sw, sh) = self.screen.unwrap_or((1280, 800));
+        self.geom = menu::Geom::for_screen(sw, sh);
 
         // Rescan on open: something may have been installed since startup, and
         // the recent files are certainly not what they were.
@@ -599,13 +682,14 @@ impl Shell {
         // would sit off to one side of the screen.
         menu.set_anchor(Anchor::BOTTOM);
         menu.set_margin(0, 0, (render::H as i32) + MARGIN * 2, 0);
-        menu.set_size(menu::W as u32, menu::H as u32);
+        menu.set_size(self.geom.w as u32, self.geom.h as u32);
         // Exclusive so typing goes to the search field rather than a window.
         menu.set_keyboard_interactivity(KeyboardInteractivity::Exclusive);
         // Not an exclusive zone: a menu overlays, it does not reserve space.
         menu.set_exclusive_zone(0);
         menu.commit();
         self.menu_opened = Some(Instant::now());
+        self.menu_closing = None;
         self.menu = Some(menu);
     }
 
@@ -623,10 +707,12 @@ impl Shell {
 
     /// Open or close the settings panel.
     fn toggle_settings(&mut self, qh: &QueueHandle<Self>) {
-        if self.settings.take().is_some() {
-            self.settings_ready = false;
-            self.settings_cursor = None;
-            self.settings_hover = None;
+        if self.settings.is_some() {
+            if self.settings_closing.is_none() {
+                self.settings_closing = Some(Instant::now());
+                self.settings_cursor = None;
+                self.settings_hover = None;
+            }
             return;
         }
 
@@ -648,6 +734,7 @@ impl Shell {
         panel.set_exclusive_zone(0);
         panel.commit();
         self.settings_opened = Some(Instant::now());
+        self.settings_closing = None;
         self.settings = Some(panel);
     }
 
@@ -679,10 +766,13 @@ impl Shell {
             self.settings_hover,
         );
 
-        let t = self
-            .settings_opened
-            .map(|o| ease_out(o.elapsed().as_secs_f32() * 1000.0 / OPEN_MS))
-            .unwrap_or(1.0);
+        let t = match self.settings_closing {
+            Some(at) => 1.0 - ease_out(phase(at, CLOSE_MS)),
+            None => self
+                .settings_opened
+                .map(|o| ease_out(phase(o, OPEN_MS)))
+                .unwrap_or(1.0),
+        };
         blit_panel(canvas, &pm, ((1.0 - t) * OPEN_RISE) as i32, t);
 
         let surface = panel.wl_surface();
@@ -725,7 +815,7 @@ impl Shell {
                 self.launch_selected(qh);
             }
             menu::Hit::Pin(i) => {
-                let pins = menu::pinned(&self.apps);
+                let pins = menu::pinned(&self.apps, self.geom.pins());
                 if let Some((_, _, _, _, argv)) = pins.get(i) {
                     if let Some(exec) = sys::resolve(
                         &argv.iter().map(String::as_str).collect::<Vec<_>>(),
@@ -824,7 +914,7 @@ impl Shell {
 
     /// Keep the selected row on screen.
     fn scroll_to_sel(&mut self) {
-        let rows = menu::rows();
+        let rows = self.geom.rows();
         if self.sel < self.scroll {
             self.scroll = self.sel;
         } else if self.sel >= self.scroll + rows {
@@ -837,7 +927,7 @@ impl Shell {
         if !self.menu_ready {
             return;
         }
-        let (w, h) = (menu::W as u32, menu::H as u32);
+        let (w, h) = (self.geom.w as u32, self.geom.h as u32);
         let Ok((buffer, canvas)) =
             self.pool
                 .create_buffer(w as i32, h as i32, w as i32 * 4, wl_shm::Format::Argb8888)
@@ -845,11 +935,13 @@ impl Shell {
             return;
         };
 
+        let g = self.geom;
         let hits = apps::filter(&self.apps, &self.query);
-        let pins = menu::pinned(&self.apps);
-        let shown = menu::rows().min(hits.len().saturating_sub(self.scroll));
+        let pins = menu::pinned(&self.apps, g.pins());
+        let shown = g.rows().min(hits.len().saturating_sub(self.scroll));
+        let recents = self.recents.len().min(g.recents());
         let hover = self.menu_cursor.and_then(|(x, y)| {
-            menu::hit(x, y, shown, pins.len(), self.places.len(), self.recents.len())
+            menu::hit(&g, x, y, shown, pins.len(), self.places.len(), recents)
         });
         self.menu_hover = hover;
 
@@ -858,6 +950,7 @@ impl Shell {
         menu::draw(
             &mut pm,
             &mut self.text,
+            &g,
             &sys::user_name(),
             &self.query,
             &hits,
@@ -865,17 +958,21 @@ impl Shell {
             self.sel,
             &pins,
             &self.places,
-            &self.recents,
+            &self.recents[..recents],
             &clock,
             &date,
             self.theme.accent_color(),
             hover,
         );
 
-        let t = self
-            .menu_opened
-            .map(|o| ease_out(o.elapsed().as_secs_f32() * 1000.0 / OPEN_MS))
-            .unwrap_or(1.0);
+        let t = match self.menu_closing {
+            // Closing runs the same shape backwards: it sinks as it fades.
+            Some(at) => 1.0 - ease_out(phase(at, CLOSE_MS)),
+            None => self
+                .menu_opened
+                .map(|o| ease_out(phase(o, OPEN_MS)))
+                .unwrap_or(1.0),
+        };
         blit_panel(canvas, &pm, ((1.0 - t) * OPEN_RISE) as i32, t);
 
         let surface = menu.wl_surface();
@@ -898,15 +995,34 @@ impl Shell {
             self.toggle_settings(qh);
         }
 
-        // An opening panel is the only thing on screen that changes without
-        // input, so it has to ask for the frames it needs.
-        let animating = |o: &Option<Instant>| {
-            o.is_some_and(|t| t.elapsed().as_secs_f32() * 1000.0 < OPEN_MS)
+        // A panel on its way in or out is the only thing on screen that changes
+        // without input, so it has to ask for the frames it needs.
+        let running = |o: &Option<Instant>, ms: f32| {
+            o.is_some_and(|t| phase(t, ms) < 1.0)
         };
-        if self.menu.is_some() && animating(&self.menu_opened) {
+
+        // Finished closing: now the surface can go. Dropping it is what closes
+        // a layer surface — a hidden one would still take input.
+        if self.menu_closing.is_some_and(|t| phase(t, CLOSE_MS) >= 1.0) {
+            self.menu = None;
+            self.menu_ready = false;
+            self.menu_closing = None;
+            self.query.clear();
+            self.sel = 0;
+            self.scroll = 0;
+        } else if self.menu.is_some()
+            && (running(&self.menu_opened, OPEN_MS) || self.menu_closing.is_some())
+        {
             self.draw_menu(qh);
         }
-        if self.settings.is_some() && animating(&self.settings_opened) {
+
+        if self.settings_closing.is_some_and(|t| phase(t, CLOSE_MS) >= 1.0) {
+            self.settings = None;
+            self.settings_ready = false;
+            self.settings_closing = None;
+        } else if self.settings.is_some()
+            && (running(&self.settings_opened, OPEN_MS) || self.settings_closing.is_some())
+        {
             self.draw_settings(qh);
         }
         let (clock, date) = sys::clock(self.theme.clock24);
@@ -928,7 +1044,10 @@ impl Shell {
 
         self.win_ids = wins.iter().map(|w| w.id.clone()).collect();
         let layout = Layout::compute(&self.text, &self.stats, &clock, &date, &wins);
-        self.hover = self.cursor.and_then(|(x, y)| layout.hit(x, y));
+        self.set_hover(self.cursor.and_then(|(x, y)| layout.hit(x, y)));
+        // Resolved before the buffer is taken: create_buffer borrows the pool
+        // out of self for as long as the canvas lives.
+        let hover = self.hover_state();
 
         let want_w = layout.width.ceil() as u32;
         if want_w != self.width {
@@ -947,7 +1066,10 @@ impl Shell {
             titles,
             self.focused
         );
-        if sig == self.sig {
+        // A hover part-way through its transition looks different every frame
+        // while describing the same state, so the signature cannot decide this
+        // on its own — it would freeze the animation on its first frame.
+        if sig == self.sig && !self.hover_animating() {
             // Nothing visible changed — keep the callback chain alive without
             // repainting, so the clock still ticks next second.
             let s = self.layer.wl_surface();
@@ -979,7 +1101,7 @@ impl Shell {
             &clock,
             &date,
             &wins,
-            self.hover,
+            hover,
             &available,
             self.theme.accent_color(),
         );

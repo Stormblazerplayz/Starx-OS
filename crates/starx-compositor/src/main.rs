@@ -25,13 +25,13 @@ use smithay::backend::renderer::damage::OutputDamageTracker;
 use smithay::backend::allocator::Fourcc;
 use smithay::backend::renderer::element::surface::WaylandSurfaceRenderElement;
 use smithay::backend::renderer::element::texture::TextureRenderElement;
-use smithay::backend::renderer::element::{Id, Kind};
+use smithay::backend::renderer::element::utils::RescaleRenderElement;
+use smithay::backend::renderer::element::{AsRenderElements, Id, Kind};
 use smithay::backend::renderer::{ExportMem, ImportMem, Renderer};
 use smithay::backend::renderer::gles::{GlesRenderer, GlesTexture};
 use smithay::backend::renderer::utils::on_commit_buffer_handler;
 use smithay::backend::renderer::Color32F;
 use smithay::backend::winit::{self, WinitEvent};
-use smithay::desktop::space::SpaceRenderElements;
 use smithay::desktop::{layer_map_for_output, LayerSurface, Space, Window, WindowSurfaceType};
 use smithay::input::keyboard::{FilterResult, KeyboardHandle};
 use smithay::input::pointer::{ButtonEvent, MotionEvent, PointerHandle};
@@ -43,7 +43,7 @@ use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::reexports::wayland_server::protocol::{wl_buffer, wl_output, wl_seat};
 use smithay::reexports::wayland_server::{Client, Display, ListeningSocket};
 use smithay::reexports::winit::platform::pump_events::PumpStatus;
-use smithay::utils::{Logical, Point, Rectangle, Serial, Size, Transform, SERIAL_COUNTER};
+use smithay::utils::{Logical, Point, Rectangle, Scale as UtilScale, Serial, Size, Transform, SERIAL_COUNTER};
 use smithay::wayland::buffer::BufferHandler;
 use smithay::wayland::compositor::{
     with_states, CompositorClientState, CompositorHandler, CompositorState,
@@ -72,6 +72,7 @@ use smithay::{
     delegate_layer_shell, delegate_output, delegate_seat, delegate_shm, delegate_xdg_shell,
 };
 
+mod anim;
 mod drm;
 mod shadow;
 mod wallpaper;
@@ -81,7 +82,9 @@ mod wallpaper;
 // z-order — first element is topmost, so the wallpaper goes last.
 smithay::backend::renderer::element::render_elements! {
     StarxElement<=GlesRenderer>;
-    Space = SpaceRenderElements<GlesRenderer, WaylandSurfaceRenderElement<GlesRenderer>>,
+    // Every window and layer surface, each wrapped so it can be scaled about
+    // its own centre while it appears.
+    Surface = RescaleRenderElement<WaylandSurfaceRenderElement<GlesRenderer>>,
     Wallpaper = TextureRenderElement<GlesTexture>,
 }
 
@@ -756,6 +759,14 @@ impl Default for RenderCache {
 /// Shared by both backends. Winit and DRM differ in how they obtain a
 /// framebuffer and how they present it, not in what a frame contains — so this
 /// is the part that must not be written twice.
+///
+/// This builds the list by hand rather than calling space_render_elements,
+/// which was the earlier approach. That helper gives one alpha and one scale to
+/// the whole scene, and animating a window needs its own: a window that is
+/// still appearing is drawn faded and slightly small while its neighbours are
+/// not. Building it here also puts the layer surfaces where the layer map says
+/// they are — Space::render_elements_for_output positions them at the output
+/// origin, which once drew the bar at (0,0) instead of its arranged position.
 fn build_elements(
     renderer: &mut GlesRenderer,
     state: &Starx,
@@ -763,80 +774,151 @@ fn build_elements(
     output_size: Size<i32, Logical>,
     cache: &mut RenderCache,
 ) -> Vec<StarxElement> {
-    // space_render_elements, not Space::render_elements_for_output: the
-    // latter builds layer surfaces as SpaceElements::Layer, which
-    // positions them at the output origin and ignores the layer map
-    // entirely — the bar rendered at (0,0) instead of its arranged
-    // (381,740). This one consults layer_map.layer_geometry().
-    let mut elements: Vec<StarxElement> = smithay::desktop::space::space_render_elements(
-        renderer,
-        [&state.space],
-        output,
-        1.0,
-    )
-    .map(|v| v.into_iter().map(StarxElement::Space).collect())
-    .unwrap_or_default();
+    let mut elements: Vec<StarxElement> = Vec::new();
+    let scale = UtilScale::from(1.0);
+    let now = std::time::Instant::now();
 
-    // Below the windows, above the wallpaper.
     let focus_surface = state.seat.get_keyboard().and_then(|k| k.current_focus());
-    for window in state.space.elements() {
-        let Some(loc) = state.space.element_location(window) else { continue };
-        let geo = window.geometry().size;
-        if geo.w <= 0 || geo.h <= 0 {
-            continue;
+    // A window being dragged has its position rewritten every frame. Easing
+    // toward that would just lag the pointer, so it is exempted.
+    let dragging = state.drag.as_ref().map(|d| match d {
+        Drag::Move(w, _) => w.clone(),
+        Drag::Resize(w, _, _) => w.clone(),
+    });
+
+    let map = layer_map_for_output(output);
+
+    // Front to back, which is the order a render element list is read in.
+    // Overlay and Top sit above every window; Bottom and Background below.
+    let layer_elements = |elements: &mut Vec<StarxElement>,
+                              renderer: &mut GlesRenderer,
+                              which: WlrLayer| {
+        for layer in map.layers_on(which) {
+            let geo = map.layer_geometry(layer).unwrap_or_default();
+            let els = layer.render_elements::<WaylandSurfaceRenderElement<GlesRenderer>>(
+                renderer,
+                geo.loc.to_physical(1),
+                scale,
+                1.0,
+            );
+            for e in els {
+                elements.push(StarxElement::Surface(RescaleRenderElement::from_element(
+                    e,
+                    (0, 0).into(),
+                    1.0,
+                )));
+            }
         }
+    };
+
+    layer_elements(&mut elements, renderer, WlrLayer::Overlay);
+    layer_elements(&mut elements, renderer, WlrLayer::Top);
+
+    // --- windows, topmost first --------------------------------------------
+    // Collected first so the shadow pass below can reuse the same animation
+    // frame rather than recomputing it and risking a different answer.
+    let mut shadows: Vec<(GlesTexture, Id, i32, i32, i32, i32, f32)> = Vec::new();
+
+    for window in state.space.elements().rev() {
+        let Some(loc) = state.space.element_location(window) else { continue };
         let focused = window
             .wl_surface()
             .zip(focus_surface.as_ref())
             .map(|(s, f)| *s == *f)
             .unwrap_or(false);
+        let settle = dragging.as_ref() == Some(window);
 
-        let tex = match cache.shadows.get(&(geo.w, geo.h, focused)) {
-            Some(t) => t.clone(),
-            None => {
-                let (buf, tw, th) = shadow::generate(geo.w, geo.h, focused);
-                match renderer.import_memory(
-                    &buf,
-                    Fourcc::Argb8888,
-                    (tw, th).into(),
-                    false,
-                ) {
-                    Ok(t) => {
-                        cache.shadows.insert((geo.w, geo.h, focused), t.clone());
-                        t
-                    }
-                    Err(e) => {
-                        eprintln!("[starx] shadow upload failed: {e:?}");
-                        continue;
-                    }
-                }
-            }
-        };
+        let anim = window.user_data().get_or_insert(anim::WinAnim::default);
+        let f = anim.frame(now, loc, focused, settle);
 
+        let at = loc + f.offset;
+        let geometry = window.geometry();
+        let geo = geometry.size;
+        // render_elements wants the origin of the surface tree, which is not
+        // where the window appears: a client drawing its own decorations keeps
+        // invisible margin outside its geometry, and geometry().loc is how far
+        // in the visible part starts. The Space stores the visible position, so
+        // the margin has to come back off before drawing — leaving it on drew
+        // every window a couple of dozen pixels high.
+        let surface_at = at - geometry.loc;
+
+        // Scale about the window's own centre, so it grows in place rather
+        // than out of its top-left corner.
+        let origin = Point::from((at.x + geo.w / 2, at.y + geo.h / 2)).to_physical(1);
+
+        let els = window.render_elements::<WaylandSurfaceRenderElement<GlesRenderer>>(
+            renderer,
+            surface_at.to_physical(1),
+            scale,
+            f.alpha,
+        );
+        for e in els {
+            elements.push(StarxElement::Surface(RescaleRenderElement::from_element(
+                e, origin, f.scale,
+            )));
+        }
+
+        if geo.w <= 0 || geo.h <= 0 {
+            continue;
+        }
+
+        // The shadow is generated per size and focus state, so a crossfade
+        // between the two needs both drawn, the incoming one over the other.
         let ids = window
             .user_data()
             .get_or_insert(|| ShadowId(Id::new(), Id::new()));
-        let id = if focused { ids.1.clone() } else { ids.0.clone() };
+        for (want_focus, id) in [(false, ids.0.clone()), (true, ids.1.clone())] {
+            let weight = if want_focus { f.focus } else { 1.0 - f.focus };
+            if weight <= 0.004 {
+                continue;
+            }
+            let key = (geo.w, geo.h, want_focus);
+            let tex = match cache.shadows.get(&key) {
+                Some(t) => t.clone(),
+                None => {
+                    let (buf, tw, th) = shadow::generate(geo.w, geo.h, want_focus);
+                    match renderer.import_memory(&buf, Fourcc::Argb8888, (tw, th).into(), false) {
+                        Ok(t) => {
+                            cache.shadows.insert(key, t.clone());
+                            t
+                        }
+                        Err(e) => {
+                            eprintln!("[starx] shadow upload failed: {e:?}");
+                            continue;
+                        }
+                    }
+                }
+            };
+            shadows.push((tex, id, at.x, at.y, geo.w, geo.h, weight * f.alpha));
+        }
+    }
 
+    // --- shadows: under every window ---------------------------------------
+    for (tex, id, x, y, w, h, alpha) in shadows {
         elements.push(StarxElement::Wallpaper(
             TextureRenderElement::from_static_texture(
                 id,
                 renderer.context_id(),
-                ((loc.x - shadow::PAD) as f64, (loc.y - shadow::PAD) as f64),
+                ((x - shadow::PAD) as f64, (y - shadow::PAD) as f64),
                 tex,
                 1,
                 Transform::Normal,
-                Some(1.0),
+                Some(alpha),
                 None,
-                Some((geo.w + shadow::PAD * 2, geo.h + shadow::PAD * 2).into()),
+                Some((w + shadow::PAD * 2, h + shadow::PAD * 2).into()),
                 None,
                 Kind::Unspecified,
             ),
         ));
     }
 
+    layer_elements(&mut elements, renderer, WlrLayer::Bottom);
+    layer_elements(&mut elements, renderer, WlrLayer::Background);
+    drop(map);
+
     // --- wallpaper: bottom ---------------------------------------
-    let need_wp = cache.wallpaper
+    let need_wp = cache
+        .wallpaper
         .as_ref()
         .map(|(_, w, h)| *w != output_size.w || *h != output_size.h)
         .unwrap_or(true);
@@ -871,6 +953,28 @@ fn build_elements(
     }
 
     elements
+}
+
+/// Whether anything on screen is still moving, and so needs another frame.
+///
+/// Damage tracking alone cannot answer this: an animation changes what the next
+/// frame should contain before anything has told the compositor that the
+/// current one is stale.
+fn scene_animating(state: &Starx) -> bool {
+    let now = std::time::Instant::now();
+    let focus_surface = state.seat.get_keyboard().and_then(|k| k.current_focus());
+    state.space.elements().any(|window| {
+        let Some(loc) = state.space.element_location(window) else { return false };
+        let Some(anim) = window.user_data().get::<anim::WinAnim>() else { return false };
+        let focused = window
+            .wl_surface()
+            .zip(focus_surface.as_ref())
+            .map(|(s, f)| *s == *f)
+            .unwrap_or(false);
+        // Read-only: pass the location it already has, so this cannot start an
+        // animation merely by asking whether one is running.
+        anim.peek(now, loc, focused).animating()
+    })
 }
 
 /// Everything a Wayland server needs before it has a screen to draw on.
@@ -1510,7 +1614,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             backend.submit(None)?;
         }
 
-        idle_frames = if presented || saw_input {
+        // An animation changes what the next frame should contain before
+        // anything has marked the current one stale, so damage alone cannot
+        // decide this. Asking the scene directly is what stops the idle pacing
+        // from cutting an animation to 20fps halfway through.
+        idle_frames = if presented || saw_input || scene_animating(&state) {
             0
         } else {
             idle_frames.saturating_add(1)

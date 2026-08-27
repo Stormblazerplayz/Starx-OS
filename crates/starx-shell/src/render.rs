@@ -22,6 +22,9 @@ const CHIP_H: f32 = 30.0;
 const RADIUS: f32 = 15.0;
 const TILE_RADIUS: f32 = 9.0;
 const CHIP_RADIUS: f32 = 9.0;
+/// How far a tile rises under the pointer. Small: the point is to acknowledge
+/// the pointer, not to get out of its way.
+const LIFT: f32 = 1.5;
 
 /// What the cursor is over.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -107,6 +110,36 @@ pub const LAUNCHERS: &[Launcher] = &[
         icon: Icon::Calculator, from: 0xf0abfc, to: 0xd946ef,
     },
 ];
+
+
+/// A hover, and how far through changing it is.
+///
+/// Hover is the one piece of feedback that happens on every single interaction,
+/// so snapping it on and off is what makes an interface feel like a diagram.
+/// Both the arriving and the departing target are kept, because a pointer moving
+/// along a row of tiles is always doing two things at once.
+#[derive(Clone, Copy, Default)]
+pub struct Hover {
+    pub target: Option<Target>,
+    /// How far the arriving target has come, 0..1.
+    pub t: f32,
+    pub leaving: Option<Target>,
+    /// How far the departing target has left to go, 1..0.
+    pub leaving_t: f32,
+}
+
+impl Hover {
+    /// How lit this target should be, 0..1.
+    pub fn mix(&self, target: Target) -> f32 {
+        if self.target == Some(target) {
+            self.t
+        } else if self.leaving == Some(target) {
+            self.leaving_t
+        } else {
+            0.0
+        }
+    }
+}
 
 /// An open window, as the shell sees it.
 pub struct WinEntry {
@@ -371,7 +404,7 @@ pub fn draw(
     clock: &str,
     date: &str,
     wins: &[WinEntry],
-    hover: Option<Target>,
+    hover: Hover,
     available: &[bool],
     accent: Color,
 ) {
@@ -420,11 +453,9 @@ pub fn draw(
     // wallpaper's capsules rather than an icon borrowed from anywhere.
     {
         let r = layout.menu_btn;
-        let lifted = if hover == Some(Target::Menu) {
-            Rect::from_xywh(r.left(), r.top() - 1.5, r.width(), r.height()).unwrap_or(r)
-        } else {
-            r
-        };
+        let lift = hover.mix(Target::Menu) * LIFT;
+        let lifted =
+            Rect::from_xywh(r.left(), r.top() - lift, r.width(), r.height()).unwrap_or(r);
         if let Some(p) = round_rect(lifted, TILE_RADIUS) {
             fill(pm, &p, &gradient(lifted, 0x8b5cf6, 0x22d3ee));
         }
@@ -446,11 +477,9 @@ pub fn draw(
     // than its gradient, so the bar never offers an action it cannot perform.
     for (i, (l, r)) in LAUNCHERS.iter().zip(&layout.tiles).enumerate() {
         let live = available.get(i).copied().unwrap_or(true);
-        let lifted = if live && hover == Some(Target::Launch(i)) {
-            Rect::from_xywh(r.left(), r.top() - 1.5, r.width(), r.height()).unwrap_or(*r)
-        } else {
-            *r
-        };
+        let lift = if live { hover.mix(Target::Launch(i)) * LIFT } else { 0.0 };
+        let lifted =
+            Rect::from_xywh(r.left(), r.top() - lift, r.width(), r.height()).unwrap_or(*r);
         if let Some(p) = round_rect(lifted, TILE_RADIUS) {
             if live {
                 fill(pm, &p, &gradient(lifted, l.from, l.to));
@@ -469,16 +498,18 @@ pub fn draw(
     // Open windows: a chip each, accented and brighter when focused, with a
     // running underline so an unfocused window still reads as open.
     for (i, (w, r)) in wins.iter().zip(&layout.windows).enumerate() {
-        let hot = hover == Some(Target::Window(i));
+        let hot = hover.mix(Target::Window(i));
+        let (cold_a, warm_a) = if w.focused { (62.0, 84.0) } else { (16.0, 34.0) };
+        let alpha = (cold_a + (warm_a - cold_a) * hot) as u8;
         let bg = if w.focused {
             Color::from_rgba8(
                 (accent.red() * 255.0) as u8,
                 (accent.green() * 255.0) as u8,
                 (accent.blue() * 255.0) as u8,
-                if hot { 84 } else { 62 },
+                alpha,
             )
         } else {
-            Color::from_rgba8(255, 255, 255, if hot { 34 } else { 16 })
+            Color::from_rgba8(255, 255, 255, alpha)
         };
         if let Some(p) = round_rect(*r, CHIP_RADIUS) {
             fill(pm, &p, &solid(bg));
