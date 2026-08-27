@@ -8,6 +8,14 @@ license.workspace = true
 [dependencies]
 smithay = { version = "0.7", default-features = false, features = [
     "backend_winit",     # run as a window during development
+    # Run on real hardware: a DRM/KMS display, GBM buffers, libinput devices,
+    # and a libseat session to be granted them. This is what lets the ISO boot
+    # to a desktop instead of a console.
+    "backend_drm",
+    "backend_gbm",
+    "backend_udev",
+    "backend_libinput",
+    "backend_session_libseat",
     "backend_egl",
     "renderer_gl",
     "wayland_frontend",

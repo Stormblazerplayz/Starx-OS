@@ -18,7 +18,8 @@ use std::os::unix::net::UnixDatagram;
 use std::sync::Arc;
 
 use smithay::backend::input::{
-    AbsolutePositionEvent, Event, InputEvent, KeyState, KeyboardKeyEvent, PointerButtonEvent,
+    AbsolutePositionEvent, Event, InputBackend, InputEvent, KeyState, KeyboardKeyEvent,
+    PointerButtonEvent, PointerMotionEvent,
 };
 use smithay::backend::renderer::damage::OutputDamageTracker;
 use smithay::backend::allocator::Fourcc;
@@ -32,8 +33,8 @@ use smithay::backend::renderer::Color32F;
 use smithay::backend::winit::{self, WinitEvent};
 use smithay::desktop::space::SpaceRenderElements;
 use smithay::desktop::{layer_map_for_output, LayerSurface, Space, Window, WindowSurfaceType};
-use smithay::input::keyboard::FilterResult;
-use smithay::input::pointer::{ButtonEvent, MotionEvent};
+use smithay::input::keyboard::{FilterResult, KeyboardHandle};
+use smithay::input::pointer::{ButtonEvent, MotionEvent, PointerHandle};
 use smithay::input::{Seat, SeatHandler, SeatState};
 use smithay::output::{Mode, Output, PhysicalProperties, Scale, Subpixel};
 use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel;
@@ -42,7 +43,7 @@ use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::reexports::wayland_server::protocol::{wl_buffer, wl_output, wl_seat};
 use smithay::reexports::wayland_server::{Client, Display, ListeningSocket};
 use smithay::reexports::winit::platform::pump_events::PumpStatus;
-use smithay::utils::{Logical, Point, Rectangle, Serial, Transform, SERIAL_COUNTER};
+use smithay::utils::{Logical, Point, Rectangle, Serial, Size, Transform, SERIAL_COUNTER};
 use smithay::wayland::buffer::BufferHandler;
 use smithay::wayland::compositor::{
     with_states, CompositorClientState, CompositorHandler, CompositorState,
@@ -71,6 +72,7 @@ use smithay::{
     delegate_layer_shell, delegate_output, delegate_seat, delegate_shm, delegate_xdg_shell,
 };
 
+mod drm;
 mod shadow;
 mod wallpaper;
 
@@ -688,29 +690,164 @@ fn wallpaper_snapshot(path: &str, w: i32, h: i32) -> Result<(), Box<dyn std::err
     Ok(())
 }
 
-fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let args: Vec<String> = std::env::args().collect();
-    // --screenshot <path> [frames]: run normally, then read the composited
-    // framebuffer back and write it out. Without this the compositor cannot be
-    // inspected at all except by a human looking at the screen.
-    let shot: Option<(String, u32)> = args.iter().position(|a| a == "--screenshot").map(|i| {
-        (
-            args.get(i + 1).cloned().unwrap_or_else(|| "screen.png".into()),
-            args.get(i + 2).and_then(|v| v.parse().ok()).unwrap_or(120),
-        )
-    });
-    if let Some(i) = args.iter().position(|a| a == "--wallpaper-snapshot") {
-        let path = args.get(i + 1).cloned().unwrap_or_else(|| "wallpaper.png".into());
-        let w = args.get(i + 2).and_then(|v| v.parse().ok()).unwrap_or(1280);
-        let h = args.get(i + 3).and_then(|v| v.parse().ok()).unwrap_or(800);
-        return wallpaper_snapshot(&path, w, h);
+/// What a frame is made of, and the textures worth keeping between frames.
+///
+/// The wallpaper is uploaded once — it never changes, and a stable Id is what
+/// keeps damage tracking from treating it as new work every frame. Shadows are
+/// identical for identical window sizes, and windows rarely resize.
+struct RenderCache {
+    wallpaper: Option<(GlesTexture, i32, i32)>,
+    wallpaper_id: Id,
+    shadows: HashMap<(i32, i32, bool), GlesTexture>,
+}
+
+impl Default for RenderCache {
+    fn default() -> Self {
+        Self {
+            wallpaper: None,
+            // Allocated once, deliberately: a fresh Id every frame would make
+            // the damage tracker treat the wallpaper as new work every time.
+            wallpaper_id: Id::new(),
+            shadows: HashMap::new(),
+        }
+    }
+}
+
+/// Build the element list for one frame, back to front.
+///
+/// Shared by both backends. Winit and DRM differ in how they obtain a
+/// framebuffer and how they present it, not in what a frame contains — so this
+/// is the part that must not be written twice.
+fn build_elements(
+    renderer: &mut GlesRenderer,
+    state: &Starx,
+    output: &Output,
+    output_size: Size<i32, Logical>,
+    cache: &mut RenderCache,
+) -> Vec<StarxElement> {
+    // space_render_elements, not Space::render_elements_for_output: the
+    // latter builds layer surfaces as SpaceElements::Layer, which
+    // positions them at the output origin and ignores the layer map
+    // entirely — the bar rendered at (0,0) instead of its arranged
+    // (381,740). This one consults layer_map.layer_geometry().
+    let mut elements: Vec<StarxElement> = smithay::desktop::space::space_render_elements(
+        renderer,
+        [&state.space],
+        output,
+        1.0,
+    )
+    .map(|v| v.into_iter().map(StarxElement::Space).collect())
+    .unwrap_or_default();
+
+    // Below the windows, above the wallpaper.
+    let focus_surface = state.seat.get_keyboard().and_then(|k| k.current_focus());
+    for window in state.space.elements() {
+        let Some(loc) = state.space.element_location(window) else { continue };
+        let geo = window.geometry().size;
+        if geo.w <= 0 || geo.h <= 0 {
+            continue;
+        }
+        let focused = window
+            .wl_surface()
+            .zip(focus_surface.as_ref())
+            .map(|(s, f)| *s == *f)
+            .unwrap_or(false);
+
+        let tex = match cache.shadows.get(&(geo.w, geo.h, focused)) {
+            Some(t) => t.clone(),
+            None => {
+                let (buf, tw, th) = shadow::generate(geo.w, geo.h, focused);
+                match renderer.import_memory(
+                    &buf,
+                    Fourcc::Argb8888,
+                    (tw, th).into(),
+                    false,
+                ) {
+                    Ok(t) => {
+                        cache.shadows.insert((geo.w, geo.h, focused), t.clone());
+                        t
+                    }
+                    Err(e) => {
+                        eprintln!("[starx] shadow upload failed: {e:?}");
+                        continue;
+                    }
+                }
+            }
+        };
+
+        let ids = window
+            .user_data()
+            .get_or_insert(|| ShadowId(Id::new(), Id::new()));
+        let id = if focused { ids.1.clone() } else { ids.0.clone() };
+
+        elements.push(StarxElement::Wallpaper(
+            TextureRenderElement::from_static_texture(
+                id,
+                renderer.context_id(),
+                ((loc.x - shadow::PAD) as f64, (loc.y - shadow::PAD) as f64),
+                tex,
+                1,
+                Transform::Normal,
+                Some(1.0),
+                None,
+                Some((geo.w + shadow::PAD * 2, geo.h + shadow::PAD * 2).into()),
+                None,
+                Kind::Unspecified,
+            ),
+        ));
     }
 
-    if let Ok(filter) = tracing_subscriber::EnvFilter::try_from_default_env() {
-        tracing_subscriber::fmt().with_env_filter(filter).init();
+    // --- wallpaper: bottom ---------------------------------------
+    let need_wp = cache.wallpaper
+        .as_ref()
+        .map(|(_, w, h)| *w != output_size.w || *h != output_size.h)
+        .unwrap_or(true);
+    if need_wp {
+        let buf = wallpaper::generate(output_size.w, output_size.h);
+        match renderer.import_memory(
+            &buf,
+            Fourcc::Argb8888,
+            (output_size.w, output_size.h).into(),
+            false,
+        ) {
+            Ok(t) => cache.wallpaper = Some((t, output_size.w, output_size.h)),
+            Err(e) => eprintln!("[starx] wallpaper upload failed: {e:?}"),
+        }
+    }
+    if let Some((tex, ww, wh)) = cache.wallpaper.clone() {
+        elements.push(StarxElement::Wallpaper(
+            TextureRenderElement::from_static_texture(
+                cache.wallpaper_id.clone(),
+                renderer.context_id(),
+                (0.0, 0.0),
+                tex,
+                1,
+                Transform::Normal,
+                Some(1.0),
+                None,
+                Some((ww, wh).into()),
+                None,
+                Kind::Unspecified,
+            ),
+        ));
     }
 
-    let mut display: Display<Starx> = Display::new()?;
+    elements
+}
+
+/// Everything a Wayland server needs before it has a screen to draw on.
+///
+/// Pulled out of main because both backends need exactly this and differ only
+/// afterwards, in where the pixels go.
+struct Session {
+    display: Display<Starx>,
+    state: Starx,
+    listener: ListeningSocket,
+    output: Output,
+}
+
+fn new_session() -> Result<Session, Box<dyn std::error::Error>> {
+    let display: Display<Starx> = Display::new()?;
     let dh = display.handle();
 
     // The output exists before the state because layer-shell handlers need it.
@@ -733,7 +870,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut seat_state = SeatState::new();
     let seat = seat_state.new_wl_seat(&dh, "starx");
 
-    let mut state = Starx {
+    let state = Starx {
         compositor_state: CompositorState::new::<Starx>(&dh),
         xdg_shell_state: XdgShellState::new::<Starx>(&dh),
         shm_state: ShmState::new::<Starx>(&dh, vec![]),
@@ -771,6 +908,356 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         pending: Vec::new(),
         spawned: 0,
     };
+
+    Ok(Session { display, state, listener, output })
+}
+
+/// Route one input event into the compositor.
+///
+/// Generic over the backend because the two that matter disagree about very
+/// little: winit delivers absolute pointer positions, libinput delivers
+/// relative ones, and everything downstream of that is identical. Writing it
+/// twice would mean every shortcut and every focus rule drifting apart.
+fn handle_input<B: InputBackend>(
+    state: &mut Starx,
+    keyboard: &KeyboardHandle<Starx>,
+    pointer: &PointerHandle<Starx>,
+    output_size: Size<i32, Logical>,
+    event: InputEvent<B>,
+) {
+    match event {
+        InputEvent::Keyboard { event } => {
+            let serial = SERIAL_COUNTER.next_serial();
+            let time = event.time_msec();
+            let pressed = event.state() == KeyState::Pressed;
+
+            keyboard.input::<(), _>(
+                state,
+                event.key_code(),
+                event.state(),
+                serial,
+                time,
+                |state, modifiers, handle| {
+                    if pressed && modifiers.alt && handle.modified_sym().raw() == SYM_TAB {
+                        state.pending.push(Action::CycleWindows);
+                        return FilterResult::Intercept(());
+                    }
+                    if pressed && modifiers.logo {
+                        match handle.modified_sym().raw() {
+                            SYM_RETURN => {
+                                state.pending.push(Action::Spawn);
+                                return FilterResult::Intercept(());
+                            }
+                            SYM_Q => {
+                                state.pending.push(Action::CloseFocused);
+                                return FilterResult::Intercept(());
+                            }
+                            SYM_F => {
+                                state.pending.push(Action::ToggleMaximize);
+                                return FilterResult::Intercept(());
+                            }
+                            SYM_LEFT => {
+                                state.pending.push(Action::Snap(Snap::Left));
+                                return FilterResult::Intercept(());
+                            }
+                            SYM_RIGHT => {
+                                state.pending.push(Action::Snap(Snap::Right));
+                                return FilterResult::Intercept(());
+                            }
+                            SYM_UP => {
+                                state.pending.push(Action::Snap(Snap::Fill));
+                                return FilterResult::Intercept(());
+                            }
+                            SYM_DOWN => {
+                                state.pending.push(Action::Snap(Snap::Restore));
+                                return FilterResult::Intercept(());
+                            }
+                            sym @ SYM_1..=0x0035 => {
+                                state.pending
+                                    .push(Action::LaunchNth((sym - SYM_1) as usize));
+                                return FilterResult::Intercept(());
+                            }
+                            _ => {}
+                        }
+                    }
+                    FilterResult::Forward
+                },
+            );
+        }
+
+        InputEvent::PointerMotionAbsolute { event } => {
+            // window_size() is physical; position_transformed wants logical.
+            let loc = event.position_transformed(output_size);
+            state.pointer_loc = loc;
+
+            // Dragging takes priority — the window follows, the client sees
+            // nothing until the button is released.
+            match state.drag.clone() {
+                Some(Drag::Move(window, offset)) => {
+                    let pos = ((loc.x - offset.x) as i32, (loc.y - offset.y) as i32);
+                    state.space.map_element(window, pos, true);
+                    return;
+                }
+                Some(Drag::Resize(window, (w0, h0), origin)) => {
+                    // The client owns its own size: we ask, it configures,
+                    // and the new dimensions arrive on its next commit.
+                    let w = (w0 as f64 + (loc.x - origin.x)).max(120.0) as i32;
+                    let h = (h0 as f64 + (loc.y - origin.y)).max(80.0) as i32;
+                    if let Some(toplevel) = window.toplevel() {
+                        toplevel.with_pending_state(|s| s.size = Some((w, h).into()));
+                        toplevel.send_pending_configure();
+                    }
+                    return;
+                }
+                None => {}
+            }
+
+            let under = state.surface_under(loc);
+
+            pointer.motion(
+                state,
+                under,
+                &MotionEvent {
+                    location: loc,
+                    serial: SERIAL_COUNTER.next_serial(),
+                    time: event.time_msec(),
+                },
+            );
+            pointer.frame(state);
+        }
+
+        InputEvent::PointerButton { event } => {
+            let serial = SERIAL_COUNTER.next_serial();
+            let button_state = event.state();
+            let loc = state.pointer_loc;
+
+            if button_state == smithay::backend::input::ButtonState::Pressed {
+                let modifiers_logo = keyboard.modifier_state().logo;
+
+                // Shell surfaces sit above the windows: a click they
+                // claim must not focus or drag a window underneath. The
+                // pointer focus set by motion already routes the button.
+                if state.layer_claims(loc) {
+                    return;
+                }
+
+
+                if let Some((window, wloc)) = state.window_under(loc) {
+                    state.space.raise_element(&window, true);
+                    if let Some(surface) = window.wl_surface() {
+                        keyboard.set_focus(state, Some(surface.into_owned()), serial);
+                    }
+                    if modifiers_logo {
+                        // Left drag moves, right drag resizes — the usual
+                        // Linux WM convention.
+                        let size = window.geometry().size;
+                        state.drag = Some(match event.button_code() {
+                            BTN_RIGHT => Drag::Resize(window, (size.w, size.h), loc),
+                            _ => Drag::Move(window, loc - wloc.to_f64()),
+                        });
+                    }
+                }
+            } else {
+                state.drag = None;
+            }
+
+            pointer.button(
+                state,
+                &ButtonEvent {
+                    button: event.button_code(),
+                    state: button_state,
+                    serial,
+                    time: event.time_msec(),
+                },
+            );
+            pointer.frame(state);
+        }
+
+        // Relative motion — what a real mouse on libinput actually sends. The
+        // pointer position is ours to keep, and it has to stay on the screen:
+        // there is no window manager underneath to clamp it.
+        InputEvent::PointerMotion { event } => {
+            let loc = state.pointer_loc + event.delta();
+            let loc = (
+                loc.x.clamp(0.0, (output_size.w - 1).max(0) as f64),
+                loc.y.clamp(0.0, (output_size.h - 1).max(0) as f64),
+            )
+                .into();
+            state.pointer_loc = loc;
+
+            match state.drag.clone() {
+                Some(Drag::Move(window, offset)) => {
+                    let pos = ((loc.x - offset.x) as i32, (loc.y - offset.y) as i32);
+                    state.space.map_element(window, pos, true);
+                    return;
+                }
+                Some(Drag::Resize(window, (w0, h0), origin)) => {
+                    let w = (w0 as f64 + (loc.x - origin.x)).max(120.0) as i32;
+                    let h = (h0 as f64 + (loc.y - origin.y)).max(80.0) as i32;
+                    if let Some(toplevel) = window.toplevel() {
+                        toplevel.with_pending_state(|s| s.size = Some((w, h).into()));
+                        toplevel.send_pending_configure();
+                    }
+                    return;
+                }
+                None => {}
+            }
+
+            let under = state.surface_under(loc);
+            pointer.motion(
+                state,
+                under,
+                &MotionEvent {
+                    location: loc,
+                    serial: SERIAL_COUNTER.next_serial(),
+                    time: event.time_msec(),
+                },
+            );
+            pointer.frame(state);
+        }
+
+        _ => {}
+    }
+}
+
+/// Run the shortcuts queued during input handling.
+///
+/// Separate from handle_input because they need the whole state mutably, and
+/// the keyboard filter closure already holds a borrow of it.
+fn apply_actions(state: &mut Starx) {
+    for action in std::mem::take(&mut state.pending) {
+        match action {
+            Action::Spawn => state.spawn_terminal(),
+            Action::CloseFocused => {
+                if let Some(window) = state.focused_window() {
+                    if let Some(toplevel) = window.toplevel() {
+                        toplevel.send_close();
+                    }
+                }
+            }
+            Action::CycleWindows => {
+                // elements() runs bottom to top, so raising the bottom-most
+                // window brings the least recently raised one forward —
+                // repeat and you cycle the whole stack.
+                //
+                // Bound to a local first: in an `if let`, the temporary
+                // holding the iterator's borrow of state.space lives for the
+                // whole body and collides with raise_element.
+                let next = state.space.elements().next().cloned();
+                if let Some(next) = next {
+                    state.space.raise_element(&next, true);
+                    let kb = state.seat.get_keyboard();
+                    let surface = next.wl_surface().map(|s| s.into_owned());
+                    if let (Some(kb), Some(sf)) = (kb, surface) {
+                        kb.set_focus(state, Some(sf), SERIAL_COUNTER.next_serial());
+                    }
+                }
+            }
+            Action::LaunchNth(i) => {
+                if let (Some(ctl), Some(addr)) =
+                    (state.ctl.as_ref(), state.shell_addr.as_ref())
+                {
+                    if let Some(path) = addr.as_pathname() {
+                        let _ = ctl.send_to(format!("launch {i}").as_bytes(), path);
+                    }
+                }
+            }
+            Action::Snap(dir) => {
+                if let Some(window) = state.focused_window() {
+                    // The usable area excludes whatever the bar reserved, so
+                    // a snapped window stops above it rather than under it.
+                    let zone = layer_map_for_output(&state.output).non_exclusive_zone();
+                    let half = zone.size.w / 2;
+
+                    let (loc, size) = match dir {
+                        Snap::Left => (zone.loc, Some((half, zone.size.h))),
+                        Snap::Right => (
+                            (zone.loc.x + half, zone.loc.y).into(),
+                            Some((zone.size.w - half, zone.size.h)),
+                        ),
+                        Snap::Fill => (zone.loc, Some((zone.size.w, zone.size.h))),
+                        // Restore hands sizing back to the client and leaves
+                        // it where it is; only the size constraint lifts.
+                        Snap::Restore => (
+                            state.space.element_location(&window).unwrap_or(zone.loc),
+                            None,
+                        ),
+                    };
+
+                    if let Some(toplevel) = window.toplevel() {
+                        toplevel.with_pending_state(|st| {
+                            st.size = size.map(|(w, h)| (w, h).into());
+                            if matches!(dir, Snap::Fill) {
+                                st.states.set(xdg_toplevel::State::Maximized);
+                            } else {
+                                st.states.unset(xdg_toplevel::State::Maximized);
+                            }
+                        });
+                        toplevel.send_pending_configure();
+                    }
+                    state.space.map_element(window, loc, true);
+                }
+            }
+            Action::ToggleMaximize => {
+                if let Some(window) = state.focused_window() {
+                    if let Some(toplevel) = window.toplevel() {
+                        let maximized = toplevel.with_pending_state(|s| {
+                            let on = s.states.contains(xdg_toplevel::State::Maximized);
+                            if on {
+                                s.states.unset(xdg_toplevel::State::Maximized);
+                                s.size = None;
+                            } else {
+                                s.states.set(xdg_toplevel::State::Maximized);
+                                // The area the shell bar has not reserved.
+                                let zone =
+                                    layer_map_for_output(&state.output).non_exclusive_zone();
+                                s.size = Some(zone.size);
+                            }
+                            !on
+                        });
+                        toplevel.send_pending_configure();
+                        if maximized {
+                            let loc =
+                                layer_map_for_output(&state.output).non_exclusive_zone().loc;
+                            state.space.map_element(window, loc, true);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let args: Vec<String> = std::env::args().collect();
+    // --screenshot <path> [frames]: run normally, then read the composited
+    // framebuffer back and write it out. Without this the compositor cannot be
+    // inspected at all except by a human looking at the screen.
+    let shot: Option<(String, u32)> = args.iter().position(|a| a == "--screenshot").map(|i| {
+        (
+            args.get(i + 1).cloned().unwrap_or_else(|| "screen.png".into()),
+            args.get(i + 2).and_then(|v| v.parse().ok()).unwrap_or(120),
+        )
+    });
+    if let Some(i) = args.iter().position(|a| a == "--wallpaper-snapshot") {
+        let path = args.get(i + 1).cloned().unwrap_or_else(|| "wallpaper.png".into());
+        let w = args.get(i + 2).and_then(|v| v.parse().ok()).unwrap_or(1280);
+        let h = args.get(i + 3).and_then(|v| v.parse().ok()).unwrap_or(800);
+        return wallpaper_snapshot(&path, w, h);
+    }
+
+    if let Ok(filter) = tracing_subscriber::EnvFilter::try_from_default_env() {
+        tracing_subscriber::fmt().with_env_filter(filter).init();
+    }
+
+    // On the ISO there is no window to render into and no compositor to nest
+    // under, so take the display directly.
+    if args.iter().any(|a| a == "--drm") {
+        return drm::run();
+    }
+
+    let Session { mut display, mut state, listener, output } = new_session()?;
+    let dh = display.handle();
 
     let (mut backend, mut winit_evt) = winit::init::<GlesRenderer>()?;
 
@@ -814,18 +1301,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     output.set_preferred(mode);
     state.space.map_output(&output, (0, 0));
 
-    // Uploaded once. Regenerating per frame would be pointless — it never
-    // changes — and a stable Id keeps damage tracking from redrawing every frame.
-    let wallpaper_id = Id::new();
-    let mut wallpaper: Option<(GlesTexture, i32, i32)> = None;
-
-    // Shadows are identical for identical window sizes, and windows rarely
-    // resize, so generate on miss and keep them.
-    let mut shadow_cache: HashMap<(i32, i32, bool), GlesTexture> = HashMap::new();
+    let mut cache = RenderCache::default();
 
     let mut damage_tracker = OutputDamageTracker::from_output(&output);
 
-    println!("[starx] WAYLAND_DISPLAY={socket}  output {}x{}", mode.size.w, mode.size.h);
+    println!("[starx] WAYLAND_DISPLAY={}  output {}x{}", state.socket, mode.size.w, mode.size.h);
     println!(
         "[starx] Super+Return new terminal | Super+Q close | Super+F maximize\n\
          [starx] Super+1..5 launch | Alt+Tab cycle | Super+arrows snap"
@@ -867,152 +1347,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 output.set_preferred(mode);
             }
 
-            WinitEvent::Input(InputEvent::Keyboard { event }) => {
-                let serial = SERIAL_COUNTER.next_serial();
-                let time = event.time_msec();
-                let pressed = event.state() == KeyState::Pressed;
-
-                keyboard.input::<(), _>(
-                    &mut state,
-                    event.key_code(),
-                    event.state(),
-                    serial,
-                    time,
-                    |state, modifiers, handle| {
-                        if pressed && modifiers.alt && handle.modified_sym().raw() == SYM_TAB {
-                            state.pending.push(Action::CycleWindows);
-                            return FilterResult::Intercept(());
-                        }
-                        if pressed && modifiers.logo {
-                            match handle.modified_sym().raw() {
-                                SYM_RETURN => {
-                                    state.pending.push(Action::Spawn);
-                                    return FilterResult::Intercept(());
-                                }
-                                SYM_Q => {
-                                    state.pending.push(Action::CloseFocused);
-                                    return FilterResult::Intercept(());
-                                }
-                                SYM_F => {
-                                    state.pending.push(Action::ToggleMaximize);
-                                    return FilterResult::Intercept(());
-                                }
-                                SYM_LEFT => {
-                                    state.pending.push(Action::Snap(Snap::Left));
-                                    return FilterResult::Intercept(());
-                                }
-                                SYM_RIGHT => {
-                                    state.pending.push(Action::Snap(Snap::Right));
-                                    return FilterResult::Intercept(());
-                                }
-                                SYM_UP => {
-                                    state.pending.push(Action::Snap(Snap::Fill));
-                                    return FilterResult::Intercept(());
-                                }
-                                SYM_DOWN => {
-                                    state.pending.push(Action::Snap(Snap::Restore));
-                                    return FilterResult::Intercept(());
-                                }
-                                sym @ SYM_1..=0x0035 => {
-                                    state.pending
-                                        .push(Action::LaunchNth((sym - SYM_1) as usize));
-                                    return FilterResult::Intercept(());
-                                }
-                                _ => {}
-                            }
-                        }
-                        FilterResult::Forward
-                    },
-                );
-            }
-
-            WinitEvent::Input(InputEvent::PointerMotionAbsolute { event }) => {
-                // window_size() is physical; position_transformed wants logical.
-                let size = backend.window_size().to_logical(1);
-                let loc = event.position_transformed(size);
-                state.pointer_loc = loc;
-
-                // Dragging takes priority — the window follows, the client sees
-                // nothing until the button is released.
-                match state.drag.clone() {
-                    Some(Drag::Move(window, offset)) => {
-                        let pos = ((loc.x - offset.x) as i32, (loc.y - offset.y) as i32);
-                        state.space.map_element(window, pos, true);
-                        return;
-                    }
-                    Some(Drag::Resize(window, (w0, h0), origin)) => {
-                        // The client owns its own size: we ask, it configures,
-                        // and the new dimensions arrive on its next commit.
-                        let w = (w0 as f64 + (loc.x - origin.x)).max(120.0) as i32;
-                        let h = (h0 as f64 + (loc.y - origin.y)).max(80.0) as i32;
-                        if let Some(toplevel) = window.toplevel() {
-                            toplevel.with_pending_state(|s| s.size = Some((w, h).into()));
-                            toplevel.send_pending_configure();
-                        }
-                        return;
-                    }
-                    None => {}
-                }
-
-                let under = state.surface_under(loc);
-
-                pointer.motion(
-                    &mut state,
-                    under,
-                    &MotionEvent {
-                        location: loc,
-                        serial: SERIAL_COUNTER.next_serial(),
-                        time: event.time_msec(),
-                    },
-                );
-                pointer.frame(&mut state);
-            }
-
-            WinitEvent::Input(InputEvent::PointerButton { event }) => {
-                let serial = SERIAL_COUNTER.next_serial();
-                let button_state = event.state();
-                let loc = state.pointer_loc;
-
-                if button_state == smithay::backend::input::ButtonState::Pressed {
-                    let modifiers_logo = keyboard.modifier_state().logo;
-
-                    // Shell surfaces sit above the windows: a click they
-                    // claim must not focus or drag a window underneath. The
-                    // pointer focus set by motion already routes the button.
-                    if state.layer_claims(loc) {
-                        return;
-                    }
-
-
-                    if let Some((window, wloc)) = state.window_under(loc) {
-                        state.space.raise_element(&window, true);
-                        if let Some(surface) = window.wl_surface() {
-                            keyboard.set_focus(&mut state, Some(surface.into_owned()), serial);
-                        }
-                        if modifiers_logo {
-                            // Left drag moves, right drag resizes — the usual
-                            // Linux WM convention.
-                            let size = window.geometry().size;
-                            state.drag = Some(match event.button_code() {
-                                BTN_RIGHT => Drag::Resize(window, (size.w, size.h), loc),
-                                _ => Drag::Move(window, loc - wloc.to_f64()),
-                            });
-                        }
-                    }
-                } else {
-                    state.drag = None;
-                }
-
-                pointer.button(
-                    &mut state,
-                    &ButtonEvent {
-                        button: event.button_code(),
-                        state: button_state,
-                        serial,
-                        time: event.time_msec(),
-                    },
-                );
-                pointer.frame(&mut state);
+            WinitEvent::Input(event) => {
+                handle_input(&mut state, &keyboard, &pointer, backend.window_size().to_logical(1), event)
             }
 
                 _ => {}
@@ -1024,107 +1360,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
 
         // Shortcuts, run outside the keyboard closure to avoid double borrows.
-        for action in std::mem::take(&mut state.pending) {
-            match action {
-                Action::Spawn => state.spawn_terminal(),
-                Action::CloseFocused => {
-                    if let Some(window) = state.focused_window() {
-                        if let Some(toplevel) = window.toplevel() {
-                            toplevel.send_close();
-                        }
-                    }
-                }
-                Action::CycleWindows => {
-                    // elements() runs bottom to top, so raising the bottom-most
-                    // window brings the least recently raised one forward —
-                    // repeat and you cycle the whole stack.
-                    //
-                    // Bound to a local first: in an `if let`, the temporary
-                    // holding the iterator's borrow of state.space lives for the
-                    // whole body and collides with raise_element.
-                    let next = state.space.elements().next().cloned();
-                    if let Some(next) = next {
-                        state.space.raise_element(&next, true);
-                        let kb = state.seat.get_keyboard();
-                        let surface = next.wl_surface().map(|s| s.into_owned());
-                        if let (Some(kb), Some(sf)) = (kb, surface) {
-                            kb.set_focus(&mut state, Some(sf), SERIAL_COUNTER.next_serial());
-                        }
-                    }
-                }
-                Action::LaunchNth(i) => {
-                    if let (Some(ctl), Some(addr)) =
-                        (state.ctl.as_ref(), state.shell_addr.as_ref())
-                    {
-                        if let Some(path) = addr.as_pathname() {
-                            let _ = ctl.send_to(format!("launch {i}").as_bytes(), path);
-                        }
-                    }
-                }
-                Action::Snap(dir) => {
-                    if let Some(window) = state.focused_window() {
-                        // The usable area excludes whatever the bar reserved, so
-                        // a snapped window stops above it rather than under it.
-                        let zone = layer_map_for_output(&state.output).non_exclusive_zone();
-                        let half = zone.size.w / 2;
-
-                        let (loc, size) = match dir {
-                            Snap::Left => (zone.loc, Some((half, zone.size.h))),
-                            Snap::Right => (
-                                (zone.loc.x + half, zone.loc.y).into(),
-                                Some((zone.size.w - half, zone.size.h)),
-                            ),
-                            Snap::Fill => (zone.loc, Some((zone.size.w, zone.size.h))),
-                            // Restore hands sizing back to the client and leaves
-                            // it where it is; only the size constraint lifts.
-                            Snap::Restore => (
-                                state.space.element_location(&window).unwrap_or(zone.loc),
-                                None,
-                            ),
-                        };
-
-                        if let Some(toplevel) = window.toplevel() {
-                            toplevel.with_pending_state(|st| {
-                                st.size = size.map(|(w, h)| (w, h).into());
-                                if matches!(dir, Snap::Fill) {
-                                    st.states.set(xdg_toplevel::State::Maximized);
-                                } else {
-                                    st.states.unset(xdg_toplevel::State::Maximized);
-                                }
-                            });
-                            toplevel.send_pending_configure();
-                        }
-                        state.space.map_element(window, loc, true);
-                    }
-                }
-                Action::ToggleMaximize => {
-                    if let Some(window) = state.focused_window() {
-                        if let Some(toplevel) = window.toplevel() {
-                            let maximized = toplevel.with_pending_state(|s| {
-                                let on = s.states.contains(xdg_toplevel::State::Maximized);
-                                if on {
-                                    s.states.unset(xdg_toplevel::State::Maximized);
-                                    s.size = None;
-                                } else {
-                                    s.states.set(xdg_toplevel::State::Maximized);
-                                    // The area the shell bar has not reserved.
-                                    let zone =
-                                        layer_map_for_output(&state.output).non_exclusive_zone();
-                                    s.size = Some(zone.size);
-                                }
-                                !on
-                            });
-                            toplevel.send_pending_configure();
-                            if maximized {
-                                let loc =
-                                    layer_map_for_output(&state.output).non_exclusive_zone().loc;
-                                state.space.map_element(window, loc, true);
-                            }
-                        }
-                    }
-                }
-            }
-        }
+        apply_actions(&mut state);
 
         state.drain_control();
         state.report_focus();
@@ -1143,113 +1379,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let age = backend.buffer_age().unwrap_or(0);
             let (renderer, mut framebuffer) = backend.bind()?;
 
-            // space_render_elements, not Space::render_elements_for_output: the
-            // latter builds layer surfaces as SpaceElements::Layer, which
-            // positions them at the output origin and ignores the layer map
-            // entirely — the bar rendered at (0,0) instead of its arranged
-            // (381,740). This one consults layer_map.layer_geometry().
-            let mut elements: Vec<StarxElement> = smithay::desktop::space::space_render_elements(
-                renderer,
-                [&state.space],
-                &output,
-                1.0,
-            )
-            .map(|v| v.into_iter().map(StarxElement::Space).collect())
-            .unwrap_or_default();
-
-            // Below the windows, above the wallpaper.
-            let focus_surface = state.seat.get_keyboard().and_then(|k| k.current_focus());
-            for window in state.space.elements() {
-                let Some(loc) = state.space.element_location(window) else { continue };
-                let geo = window.geometry().size;
-                if geo.w <= 0 || geo.h <= 0 {
-                    continue;
-                }
-                let focused = window
-                    .wl_surface()
-                    .zip(focus_surface.as_ref())
-                    .map(|(s, f)| *s == *f)
-                    .unwrap_or(false);
-
-                let tex = match shadow_cache.get(&(geo.w, geo.h, focused)) {
-                    Some(t) => t.clone(),
-                    None => {
-                        let (buf, tw, th) = shadow::generate(geo.w, geo.h, focused);
-                        match renderer.import_memory(
-                            &buf,
-                            Fourcc::Argb8888,
-                            (tw, th).into(),
-                            false,
-                        ) {
-                            Ok(t) => {
-                                shadow_cache.insert((geo.w, geo.h, focused), t.clone());
-                                t
-                            }
-                            Err(e) => {
-                                eprintln!("[starx] shadow upload failed: {e:?}");
-                                continue;
-                            }
-                        }
-                    }
-                };
-
-                let ids = window
-                    .user_data()
-                    .get_or_insert(|| ShadowId(Id::new(), Id::new()));
-                let id = if focused { ids.1.clone() } else { ids.0.clone() };
-
-                elements.push(StarxElement::Wallpaper(
-                    TextureRenderElement::from_static_texture(
-                        id,
-                        renderer.context_id(),
-                        ((loc.x - shadow::PAD) as f64, (loc.y - shadow::PAD) as f64),
-                        tex,
-                        1,
-                        Transform::Normal,
-                        Some(1.0),
-                        None,
-                        Some((geo.w + shadow::PAD * 2, geo.h + shadow::PAD * 2).into()),
-                        None,
-                        Kind::Unspecified,
-                    ),
-                ));
-            }
-
-            // --- wallpaper: bottom ---------------------------------------
-            let need_wp = wallpaper
-                .as_ref()
-                .map(|(_, w, h)| *w != output_size.w || *h != output_size.h)
-                .unwrap_or(true);
-            if need_wp {
-                let buf = wallpaper::generate(output_size.w, output_size.h);
-                match renderer.import_memory(
-                    &buf,
-                    Fourcc::Argb8888,
-                    (output_size.w, output_size.h).into(),
-                    false,
-                ) {
-                    Ok(t) => wallpaper = Some((t, output_size.w, output_size.h)),
-                    Err(e) => eprintln!("[starx] wallpaper upload failed: {e:?}"),
-                }
-            }
-            if let Some((tex, ww, wh)) = wallpaper.clone() {
-                elements.push(StarxElement::Wallpaper(
-                    TextureRenderElement::from_static_texture(
-                        wallpaper_id.clone(),
-                        renderer.context_id(),
-                        (0.0, 0.0),
-                        tex,
-                        1,
-                        Transform::Normal,
-                        Some(1.0),
-                        None,
-                        Some((ww, wh).into()),
-                        None,
-                        Kind::Unspecified,
-                    ),
-                ));
-            }
-
+            let elements =
+                build_elements(renderer, &state, &output, output_size, &mut cache);
             // Damage drives whether we present at all. An idle desktop with
             // nothing moving should cost nothing; presenting 60 identical
             // frames a second is pure waste.
