@@ -71,6 +71,7 @@ const OPEN_RISE: f32 = 14.0;
 
 /// Ease-out cubic: fast at the start, settling at the end. A linear fade reads
 /// as a dissolve; this reads as something arriving.
+
 fn ease_out(t: f32) -> f32 {
     let t = t.clamp(0.0, 1.0);
     1.0 - (1.0 - t).powi(3)
@@ -228,6 +229,9 @@ struct Shell {
     /// When the hover last changed, and what it moved off. Together these turn
     /// a boolean into something that can be drawn part-way.
     hover_since: Instant,
+    /// Cursor as of the last layout. A hover can only change when this does,
+    /// which is what lets an idle frame skip measuring any text at all.
+    last_cursor: Option<(f64, f64)>,
     hover_prev: Option<Target>,
     /// Set while a panel is playing its closing animation. The surface outlives
     /// the decision to close it by exactly that long.
@@ -357,6 +361,7 @@ fn main() {
         cursor: None,
         hover: None,
         hover_since: Instant::now(),
+        last_cursor: None,
         hover_prev: None,
         menu_closing: None,
         settings_closing: None,
@@ -1043,6 +1048,36 @@ impl Shell {
             .collect();
 
         self.win_ids = wins.iter().map(|w| w.id.clone()).collect();
+
+        // Decide whether to draw before doing anything expensive.
+        //
+        // Layout::compute measures every label with fontdue, and it used to run
+        // above this check — so the bar measured its own text sixty times a
+        // second in order to conclude it had nothing to redraw. Idle cost was
+        // a fifth of a core. The signature is built from the raw values
+        // instead, which is a handful of string compares.
+        let titles: Vec<&str> = wins.iter().map(|w| w.title.as_str()).collect();
+        let sig = format!(
+            "{clock}|{date}|{}|{:?}|{}",
+            self.stats.cpu_label(),
+            titles,
+            self.focused
+        );
+        // Hover is not in the signature: it is derived from the layout, which
+        // is what this is trying to avoid computing. The cursor moving is the
+        // cheaper question, and it is the only thing that can change a hover.
+        let cursor_moved = self.cursor != self.last_cursor;
+        if sig == self.sig && !cursor_moved && !self.hover_animating() {
+            // Nothing visible changed — keep the callback chain alive without
+            // repainting, so the clock still ticks next second.
+            let s = self.layer.wl_surface();
+            s.frame(qh, FrameCallbackData(s.clone()));
+            self.layer.commit();
+            return;
+        }
+        self.sig = sig;
+        self.last_cursor = self.cursor;
+
         let layout = Layout::compute(&self.text, &self.stats, &clock, &date, &wins);
         self.set_hover(self.cursor.and_then(|(x, y)| layout.hit(x, y)));
         // Resolved before the buffer is taken: create_buffer borrows the pool
@@ -1057,27 +1092,6 @@ impl Shell {
             self.layer.set_size(want_w, self.height);
             self.layer.commit();
         }
-
-        let titles: Vec<&str> = wins.iter().map(|w| w.title.as_str()).collect();
-        let sig = format!(
-            "{clock}|{date}|{}|{:?}|{:?}|{}",
-            self.stats.cpu_label(),
-            self.hover,
-            titles,
-            self.focused
-        );
-        // A hover part-way through its transition looks different every frame
-        // while describing the same state, so the signature cannot decide this
-        // on its own — it would freeze the animation on its first frame.
-        if sig == self.sig && !self.hover_animating() {
-            // Nothing visible changed — keep the callback chain alive without
-            // repainting, so the clock still ticks next second.
-            let s = self.layer.wl_surface();
-            s.frame(qh, FrameCallbackData(s.clone()));
-            self.layer.commit();
-            return;
-        }
-        self.sig = sig;
 
         // Computed before the pool is borrowed mutably below.
         let available = self.availability();
