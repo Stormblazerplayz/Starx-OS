@@ -29,6 +29,14 @@ fail() {
     exec $BB sh
 }
 
+# Load what the search itself needs. squashfs, loop, sr_mod and the virtio
+# drivers are built into the kernel; isofs and overlay are not, and without
+# isofs the iso9660 mount below silently fails on every device.
+KVER=$($BB uname -r)
+for m in isofs overlay; do
+    [ -f "/lib/modules/$KVER/$m.ko" ] && $BB insmod "/lib/modules/$KVER/$m.ko" 2>/dev/null
+done
+
 echo "[starx-live] looking for the Starx medium"
 
 # Device nodes appear asynchronously. Poll rather than sleeping a fixed time:
@@ -52,10 +60,6 @@ done
 
 [ -n "$FOUND" ] || fail "no medium containing /live/filesystem.squashfs"
 echo "[starx-live] booting from $FOUND"
-
-$BB modprobe loop 2>/dev/null
-$BB modprobe squashfs 2>/dev/null
-$BB modprobe overlay 2>/dev/null
 
 $BB mount -t squashfs -o ro,loop /mnt/iso/live/filesystem.squashfs /mnt/squash \
     || fail "could not mount the squashfs"

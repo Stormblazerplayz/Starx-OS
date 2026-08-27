@@ -113,11 +113,36 @@ comes from differencing `/proc/stat` jiffies between samples; memory from
 `/proc/meminfo` `MemAvailable`, which is the honest figure — `MemFree` alone
 ignores reclaimable cache and badly overstates usage.
 
-**There is no battery, wifi, or bluetooth indicator, on purpose.** Starx
-currently runs nested under WSLg, which has no battery and virtualised
-networking. Those readings would be invented, and a bar that displays a number
-it did not measure is worse than one that omits it. They arrive with the
-DRM/KMS backend, reading `/sys/class/power_supply` and friends.
+**There is no battery, wifi, or bluetooth indicator, on purpose.** In
+development Starx runs nested under WSLg, and on the ISO it runs in a VM —
+neither has a battery, and both virtualise networking. Those readings would be
+invented, and a bar that displays a number it did not measure is worse than one
+that omits it. They belong on a machine that has the hardware, read from
+`/sys/class/power_supply` and friends.
+
+---
+
+## Two backends, one frame
+
+The compositor runs either nested (`winit`, for development) or on the bare
+display (`--drm`, which is what the ISO starts). They share `build_elements`,
+`handle_input` and `apply_actions`: the difference is where a framebuffer comes
+from and how it is presented, not what a frame contains or what a key does.
+
+Three things genuinely differ, and each is a comment in `drm.rs`:
+
+- **Output transform.** winit renders into an EGL window surface whose origin
+  is bottom-left, so it declares `Flipped180`. `DrmCompositor` hands the
+  renderer a dmabuf that is already the right way up, so DRM declares `Normal`.
+- **Pointer motion.** winit reports absolute positions. libinput reports
+  relative deltas for a mouse, so the DRM path keeps the cursor position itself
+  and clamps it to the output — there is no window manager underneath to do it.
+- **Pacing.** The winit loop sleeps a frame budget. The DRM loop waits for the
+  VBlank that says the last flip reached the screen, which is the real clock.
+
+The DRM backend needs a seat before it can do anything: libseat asks logind
+first and falls back to seatd. Without one, the DRM ioctls need root and the
+input devices are unreadable.
 
 ---
 
@@ -154,4 +179,8 @@ DRM/KMS backend, reading `/sys/class/power_supply` and friends.
   is parked out of the module tree, awaiting reintegration as a GLES pass.
 - **Server-side decorations**, so every app gets consistent chrome rather than
   drawing its own or none.
-- **Real hardware** — the DRM/KMS backend, and with it the hardware indicators.
+- **Real hardware indicators** — battery, wifi, bluetooth — once Starx runs on
+  a machine that has them rather than in a VM.
+- **Persistence.** The ISO is a live image: everything installed lives in a
+  tmpfs and is gone at reboot. An installer that writes to a disk is the next
+  real milestone.

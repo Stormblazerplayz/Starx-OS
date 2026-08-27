@@ -1,20 +1,34 @@
 # Start the Starx desktop on the first virtual terminal.
 #
-# The compositor needs three things from the system to drive real hardware:
-# a seat (so logind grants it the input devices), DRM master on a card, and a
-# TTY it owns. Binding to tty1 and taking the seat is how a Wayland compositor
-# normally gets all three.
+# The compositor needs three things from the system to drive real hardware: a
+# seat (so logind grants it the DRM device and the input devices), DRM master on
+# a card, and a TTY it owns. PAMName=login is what opens the logind session that
+# libseat then asks for the first two; TTYPath is what settles the third.
 
 [Unit]
 Description=Starx desktop
-After=systemd-user-sessions.service systemd-logind.service seatd.service
+After=systemd-user-sessions.service systemd-logind.service seatd.service dbus.service
 Wants=seatd.service
+Requires=dbus.service
 Conflicts=getty@tty1.service
 After=getty@tty1.service
 
+# A desktop that cannot start should leave a console behind, not a black
+# screen — the Conflicts above has already taken tty1's getty away.
+OnFailure=getty@tty1.service
+
 [Service]
 Type=simple
-ExecStart=/usr/bin/starx-compositor
+# Under dbus-run-session so the compositor and everything it launches share a
+# session bus. GTK applications — the file manager, the browser — need one, and
+# a system service is not given one.
+ExecStart=/usr/bin/dbus-run-session -- /usr/bin/starx-compositor --drm
+
+# The Wayland socket and the shell's control socket both live here. A system
+# service is given no XDG_RUNTIME_DIR, so it has to be made and named.
+RuntimeDirectory=starx
+Environment=XDG_RUNTIME_DIR=/run/starx
+Environment=XKB_DEFAULT_LAYOUT=us
 
 # Own tty1 outright: without this the kernel keeps drawing the console over
 # whatever the compositor renders.
@@ -33,7 +47,6 @@ User=root
 # screen, but not spin if it fails at startup.
 Restart=on-failure
 RestartSec=2
-StartLimitBurst=5
 
 [Install]
 WantedBy=multi-user.target

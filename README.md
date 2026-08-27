@@ -38,6 +38,50 @@ banner, mounts its filesystems, reports how much RAM it's using, and drops you a
 
 ---
 
+## The ISO — a real, bootable Starx
+
+Two scripts, neither of which needs root:
+
+```sh
+bash iso/build-rootfs.sh    # ~5 min   - Ubuntu base + the packages Starx needs
+bash iso/build-iso.sh       # ~5 min   - squashfs, initramfs, GRUB -> starx.iso
+```
+
+Then boot it:
+
+```sh
+qemu-system-x86_64 -m 4G -smp 4 -device virtio-gpu-pci -cdrom ~/.cache/starx/iso/starx.iso
+```
+
+`virtio-gpu-pci` matters. The desktop needs a DRM device to draw on, and the
+kernel in the image carries `virtio_gpu` and `vmwgfx` but not `bochs` — so
+QEMU's default `-vga std` boots fine and gives the compositor nothing to use.
+
+**What is actually on the image.** A real Ubuntu 24.04 userland: dpkg, apt,
+systemd, systemd-networkd for DHCP and systemd-resolved for DNS. That is what
+makes `apt install` work rather than merely appear to:
+
+```
+# apt-get install -y htop
+Setting up libnl-3-200:amd64 ...
+Setting up libnl-genl-3-200:amd64 ...
+Setting up htop (3.3.0-4build1) ...
+```
+
+Writes land in a tmpfs stacked over the read-only squashfs, so anything
+installed is real until the next reboot — the normal bargain for a live image.
+
+**Why it is built the way it is.** Every step runs unprivileged, which ruled
+out the obvious approaches: `mmdebstrap --unshare` needs the setuid
+`newuidmap`, its fakechroot mode runs `gpgv` from a rootfs that has none yet,
+and its chrootless mode cannot run maintainer scripts that must execute inside
+the target. So the build starts from Ubuntu's own published base tarball and
+unpacks packages into it, deferring their configure step to the first boot,
+where a real root exists. `mksquashfs -all-root` fixes ownership on the way
+into the image.
+
+---
+
 ## What each folder is
 
 | Path | What it is |
@@ -45,6 +89,7 @@ banner, mounts its filesystems, reports how much RAM it's using, and drops you a
 | `crates/starx-init/` | **The first program that runs.** See below. |
 | `crates/starx-compositor/` | The Wayland server: windows, input, wallpaper. |
 | `crates/starx-shell/` | The bar, as a layer-shell client of the compositor. |
+| `iso/` | The bootable image: rootfs, initramfs, GRUB, the systemd units. |
 | `scripts/` | Build and run scripts. You mostly just run these. |
 | `kernel/` | The Linux kernel source + the compiled engine. Downloaded, not written by you. |
 | `build/` | Output. Throwaway — safe to delete anytime. |
@@ -90,8 +135,13 @@ starx-shell --snapshot bar.png 3                # 3 = magnification
 - **M2 — done.** A compositor: talks to the GPU, reads your mouse and keyboard.
 - **M3 — mostly.** Real Wayland clients, focus, raise, move, resize, maximize, close.
 - **M4 — partly.** Wallpaper and window shadows are in. Rounded corners and blur are not.
-- **M5 — you are here.** The bar: launchers, live window list, clock, CPU and RAM.
-- **M6** — Real hardware. Audio, wifi, sleep/resume.
+- **M5 — done.** The bar: launchers, live window list, clock, CPU and RAM.
+- **M6 — you are here.** A real ISO. Boots on a VM, reaches a login, gets an
+  address by DHCP, resolves names, and installs packages from the Ubuntu
+  archive. The compositor has a DRM/KMS backend, so the image boots to the
+  desktop rather than to a console.
+- **M7** — Persistence: an installer that puts Starx on a disk instead of
+  running it from RAM. Audio, wifi, sleep/resume.
 
 **Read [DESIGN.md](DESIGN.md) before changing how anything looks.** It carries the palette,
 the geometry, and the reasoning behind the compositor/shell split — including which readings
