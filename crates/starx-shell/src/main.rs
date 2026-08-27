@@ -41,6 +41,7 @@ use wayland_client::{
 };
 
 mod apps;
+mod menu;
 mod render;
 mod settings;
 mod sys;
@@ -58,6 +59,51 @@ const MARGIN: i32 = 14;
 ///
 /// The Wayland socket name doubles as the key, so a shell always talks to the
 /// compositor that started it even with several Starx instances running.
+
+/// How long a panel takes to appear, and how far it travels doing it.
+const OPEN_MS: f32 = 150.0;
+const OPEN_RISE: f32 = 14.0;
+
+/// Ease-out cubic: fast at the start, settling at the end. A linear fade reads
+/// as a dissolve; this reads as something arriving.
+fn ease_out(t: f32) -> f32 {
+    let t = t.clamp(0.0, 1.0);
+    1.0 - (1.0 - t).powi(3)
+}
+
+/// Copy a panel into its Wayland buffer, lifting and fading it as it opens.
+///
+/// Done here rather than by drawing the panel somewhere else each frame: the
+/// layout code stays free of animation state, and shifting rows during the
+/// copy costs nothing that the copy was not already paying.
+///
+/// tiny-skia is premultiplied, so scaling all four channels by the same alpha
+/// leaves a valid premultiplied pixel — no un-premultiply round trip needed.
+fn blit_panel(canvas: &mut [u8], pm: &Pixmap, dy: i32, alpha: f32) {
+    let (w, h) = (pm.width() as usize, pm.height() as usize);
+    let src = pm.data();
+    let a = alpha.clamp(0.0, 1.0);
+    for y in 0..h {
+        // Where this output row comes from: shifting the source down by dy
+        // makes the panel appear to rise into place.
+        let sy = y as i32 - dy;
+        let d = y * w * 4;
+        if sy < 0 || sy >= h as i32 {
+            canvas[d..d + w * 4].fill(0);
+            continue;
+        }
+        let soff = sy as usize * w * 4;
+        for x in 0..w {
+            let (di, si) = (d + x * 4, soff + x * 4);
+            // tiny-skia is RGBA; wl_shm Argb8888 is BGRA on little-endian.
+            canvas[di] = (src[si + 2] as f32 * a) as u8;
+            canvas[di + 1] = (src[si + 1] as f32 * a) as u8;
+            canvas[di + 2] = (src[si] as f32 * a) as u8;
+            canvas[di + 3] = (src[si + 3] as f32 * a) as u8;
+        }
+    }
+}
+
 fn connect_ctl() -> Option<UnixDatagram> {
     let display = std::env::var("WAYLAND_DISPLAY").ok()?;
     let dir = std::env::var("XDG_RUNTIME_DIR").unwrap_or_else(|_| "/tmp".into());
@@ -104,6 +150,14 @@ struct Shell {
     sel: usize,
     scroll: usize,
     menu_cursor: Option<(f64, f64)>,
+    menu_hover: Option<menu::Hit>,
+    /// Read when the menu opens. Recent files and the places both come off the
+    /// filesystem, and neither is worth a stat() every frame.
+    places: Vec<(String, String)>,
+    recents: Vec<sys::Recent>,
+    /// When the menu began opening, so the frames in between can show it
+    /// arriving rather than simply being there.
+    menu_opened: Option<Instant>,
 
     /// The settings panel, present only while open — same reasoning as the
     /// menu above: a hidden layer surface still takes input.
@@ -116,6 +170,7 @@ struct Shell {
     /// a worse trade than one that is right when you open it.
     sysinfo: sys::SystemInfo,
     settings_cursor: Option<(f64, f64)>,
+    settings_opened: Option<Instant>,
     settings_hover: Option<settings::Hit>,
     /// Set from the control socket and acted on in draw(): poll_focus has no
     /// QueueHandle, and creating a surface needs one.
@@ -236,12 +291,17 @@ fn main() {
         sel: 0,
         scroll: 0,
         menu_cursor: None,
+        menu_hover: None,
+        places: Vec::new(),
+        recents: Vec::new(),
+        menu_opened: None,
         settings: None,
         settings_ready: false,
         page: settings::Page::About,
         theme: settings::Theme::load(),
         sysinfo: sys::SystemInfo::read(),
         settings_cursor: None,
+        settings_opened: None,
         settings_hover: None,
         pending_settings: false,
         screen: None,
@@ -310,13 +370,28 @@ fn snapshot_menu(path: &str) {
     let query = "";
     let hits = apps::filter(&apps, query);
 
-    let mut pm = Pixmap::new(render::MENU_W as u32, render::MENU_H as u32).expect("pixmap");
+    let mut pm = Pixmap::new(menu::W as u32, menu::H as u32).expect("pixmap");
     // Composited over the wallpaper charcoal: the menu is translucent, so its
     // contrast cannot be judged against transparency.
     pm.fill(tiny_skia::Color::from_rgba8(30, 31, 41, 255));
-    render::draw_menu(
-        &mut pm, &mut text, &hits, query, 0, 0, None,
-        settings::Theme::load().accent_color(),
+    let theme = settings::Theme::load();
+    let (clock, date) = sys::clock(theme.clock24);
+    let pins = menu::pinned(&apps);
+    menu::draw(
+        &mut pm,
+        &mut text,
+        &sys::user_name(),
+        query,
+        &hits,
+        0,
+        0,
+        &pins,
+        &sys::places(),
+        &sys::recent_files(6),
+        &clock,
+        &date,
+        theme.accent_color(),
+        None,
     );
 
     match pm.save_png(path) {
@@ -501,8 +576,12 @@ impl Shell {
             return;
         }
 
-        // Rescan on open: something may have been installed since startup.
+        // Rescan on open: something may have been installed since startup, and
+        // the recent files are certainly not what they were.
         self.apps = apps::scan();
+        self.places = sys::places();
+        self.recents = sys::recent_files(6);
+        self.menu_hover = None;
         self.query.clear();
         self.sel = 0;
         self.scroll = 0;
@@ -515,15 +594,18 @@ impl Shell {
             Some("starx-menu"),
             None,
         );
-        menu.set_anchor(Anchor::BOTTOM | Anchor::LEFT);
-        // Sits just above the bar, aligned to its left edge.
-        menu.set_margin(0, 0, (render::H as i32) + MARGIN * 2, MARGIN);
-        menu.set_size(render::MENU_W as u32, render::MENU_H as u32);
+        // Anchored to the bottom and centred horizontally: it rises from the
+        // bar rather than from a corner, and at this size a left-aligned panel
+        // would sit off to one side of the screen.
+        menu.set_anchor(Anchor::BOTTOM);
+        menu.set_margin(0, 0, (render::H as i32) + MARGIN * 2, 0);
+        menu.set_size(menu::W as u32, menu::H as u32);
         // Exclusive so typing goes to the search field rather than a window.
         menu.set_keyboard_interactivity(KeyboardInteractivity::Exclusive);
         // Not an exclusive zone: a menu overlays, it does not reserve space.
         menu.set_exclusive_zone(0);
         menu.commit();
+        self.menu_opened = Some(Instant::now());
         self.menu = Some(menu);
     }
 
@@ -565,6 +647,7 @@ impl Shell {
         panel.set_keyboard_interactivity(KeyboardInteractivity::Exclusive);
         panel.set_exclusive_zone(0);
         panel.commit();
+        self.settings_opened = Some(Instant::now());
         self.settings = Some(panel);
     }
 
@@ -596,12 +679,11 @@ impl Shell {
             self.settings_hover,
         );
 
-        for (dst, src) in canvas.chunks_exact_mut(4).zip(pm.data().chunks_exact(4)) {
-            dst[0] = src[2];
-            dst[1] = src[1];
-            dst[2] = src[0];
-            dst[3] = src[3];
-        }
+        let t = self
+            .settings_opened
+            .map(|o| ease_out(o.elapsed().as_secs_f32() * 1000.0 / OPEN_MS))
+            .unwrap_or(1.0);
+        blit_panel(canvas, &pm, ((1.0 - t) * OPEN_RISE) as i32, t);
 
         let surface = panel.wl_surface();
         surface.damage_buffer(0, 0, w as i32, h as i32);
@@ -632,6 +714,77 @@ impl Shell {
                 self.theme.save();
                 self.sig.clear();
             }
+        }
+    }
+
+    /// Act on a click somewhere in the start menu.
+    fn menu_click(&mut self, hit: menu::Hit, qh: &QueueHandle<Self>) {
+        match hit {
+            menu::Hit::Row(row) => {
+                self.sel = self.scroll + row;
+                self.launch_selected(qh);
+            }
+            menu::Hit::Pin(i) => {
+                let pins = menu::pinned(&self.apps);
+                if let Some((_, _, _, _, argv)) = pins.get(i) {
+                    if let Some(exec) = sys::resolve(
+                        &argv.iter().map(String::as_str).collect::<Vec<_>>(),
+                    ) {
+                        self.run(&exec, &[]);
+                    }
+                }
+                self.toggle_menu(qh);
+            }
+            menu::Hit::Place(i) => {
+                if let Some((_, path)) = self.places.get(i).cloned() {
+                    self.open_path(&path);
+                }
+                self.toggle_menu(qh);
+            }
+            menu::Hit::Recent(i) => {
+                if let Some(path) = self.recents.get(i).map(|r| r.path.clone()) {
+                    self.open_path(&path);
+                }
+                self.toggle_menu(qh);
+            }
+            menu::Hit::Power => {
+                // The one action here that ends the session. systemctl first,
+                // because on the ISO that is what is actually running.
+                for (cmd, args) in [("systemctl", &["poweroff"][..]), ("poweroff", &[])] {
+                    let mut c = Command::new(cmd);
+                    c.args(args);
+                    if c.spawn().is_ok() {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Hand a file or folder to whatever opens it.
+    fn open_path(&self, path: &str) {
+        let candidates: [(&str, Vec<&str>); 2] =
+            [("xdg-open", vec![path]), ("pcmanfm", vec![path])];
+        for (exec, args) in candidates {
+            let Some(found) = sys::resolve(&[exec]) else { continue };
+            let mut c = Command::new(found);
+            c.args(args);
+            sys::wayland_only(&mut c);
+            if c.spawn().is_ok() {
+                return;
+            }
+        }
+        eprintln!("[shell] nothing available to open {path}");
+    }
+
+    /// Spawn a resolved program as a Starx client.
+    fn run(&self, exec: &str, args: &[&str]) {
+        let mut c = Command::new(exec);
+        c.args(args);
+        sys::wayland_only(&mut c);
+        match c.spawn() {
+            Ok(_) => println!("[shell] launched {exec}"),
+            Err(e) => eprintln!("[shell] {exec} failed: {e}"),
         }
     }
 
@@ -671,7 +824,7 @@ impl Shell {
 
     /// Keep the selected row on screen.
     fn scroll_to_sel(&mut self) {
-        let rows = render::menu_rows();
+        let rows = menu::rows();
         if self.sel < self.scroll {
             self.scroll = self.sel;
         } else if self.sel >= self.scroll + rows {
@@ -684,7 +837,7 @@ impl Shell {
         if !self.menu_ready {
             return;
         }
-        let (w, h) = (render::MENU_W as u32, render::MENU_H as u32);
+        let (w, h) = (menu::W as u32, menu::H as u32);
         let Ok((buffer, canvas)) =
             self.pool
                 .create_buffer(w as i32, h as i32, w as i32 * 4, wl_shm::Format::Argb8888)
@@ -693,23 +846,37 @@ impl Shell {
         };
 
         let hits = apps::filter(&self.apps, &self.query);
-        let hover = self
-            .menu_cursor
-            .and_then(|(x, y)| render::menu_hit(x, y))
-            .filter(|row| self.scroll + row < hits.len());
+        let pins = menu::pinned(&self.apps);
+        let shown = menu::rows().min(hits.len().saturating_sub(self.scroll));
+        let hover = self.menu_cursor.and_then(|(x, y)| {
+            menu::hit(x, y, shown, pins.len(), self.places.len(), self.recents.len())
+        });
+        self.menu_hover = hover;
 
+        let (clock, date) = sys::clock(self.theme.clock24);
         let mut pm = Pixmap::new(w, h).expect("pixmap");
-        let accent = self.theme.accent_color();
-        render::draw_menu(
-            &mut pm, &mut self.text, &hits, &self.query, self.sel, self.scroll, hover, accent,
+        menu::draw(
+            &mut pm,
+            &mut self.text,
+            &sys::user_name(),
+            &self.query,
+            &hits,
+            self.scroll,
+            self.sel,
+            &pins,
+            &self.places,
+            &self.recents,
+            &clock,
+            &date,
+            self.theme.accent_color(),
+            hover,
         );
 
-        for (dst, src) in canvas.chunks_exact_mut(4).zip(pm.data().chunks_exact(4)) {
-            dst[0] = src[2];
-            dst[1] = src[1];
-            dst[2] = src[0];
-            dst[3] = src[3];
-        }
+        let t = self
+            .menu_opened
+            .map(|o| ease_out(o.elapsed().as_secs_f32() * 1000.0 / OPEN_MS))
+            .unwrap_or(1.0);
+        blit_panel(canvas, &pm, ((1.0 - t) * OPEN_RISE) as i32, t);
 
         let surface = menu.wl_surface();
         surface.damage_buffer(0, 0, w as i32, h as i32);
@@ -729,6 +896,18 @@ impl Shell {
         self.poll_focus();
         if std::mem::take(&mut self.pending_settings) {
             self.toggle_settings(qh);
+        }
+
+        // An opening panel is the only thing on screen that changes without
+        // input, so it has to ask for the frames it needs.
+        let animating = |o: &Option<Instant>| {
+            o.is_some_and(|t| t.elapsed().as_secs_f32() * 1000.0 < OPEN_MS)
+        };
+        if self.menu.is_some() && animating(&self.menu_opened) {
+            self.draw_menu(qh);
+        }
+        if self.settings.is_some() && animating(&self.settings_opened) {
+            self.draw_settings(qh);
         }
         let (clock, date) = sys::clock(self.theme.clock24);
 
@@ -958,7 +1137,7 @@ impl PointerHandler for Shell {
                     PointerEventKind::Leave { .. } => self.menu_cursor = None,
                     PointerEventKind::Release { button, .. } if button == 0x110 => {
                         self.menu_cursor = Some(e.position);
-                        menu_click = render::menu_hit(e.position.0, e.position.1);
+                        menu_click = self.menu_hover;
                     }
                     _ => {}
                 }
@@ -997,9 +1176,8 @@ impl PointerHandler for Shell {
             self.draw(qh);
             return;
         }
-        if let Some(row) = menu_click {
-            self.sel = self.scroll + row;
-            self.launch_selected(qh);
+        if let Some(hit) = menu_click {
+            self.menu_click(hit, qh);
             self.draw(qh);
             return;
         }

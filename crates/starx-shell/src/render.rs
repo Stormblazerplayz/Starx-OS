@@ -43,13 +43,13 @@ pub struct Launcher {
     /// Environment the program needs. Firefox, for one, only picks Wayland
     /// over XWayland when told to.
     pub env: &'static [(&'static str, &'static str)],
-    icon: Icon,
-    from: u32,
-    to: u32,
+    pub(crate) icon: Icon,
+    pub(crate) from: u32,
+    pub(crate) to: u32,
 }
 
 #[derive(Clone, Copy)]
-enum Icon {
+pub(crate) enum Icon {
     Terminal,
     Browser,
     Files,
@@ -262,7 +262,7 @@ pub(crate) fn solid(color: Color) -> Paint<'static> {
     p
 }
 
-fn gradient(r: Rect, from: u32, to: u32) -> Paint<'static> {
+pub(crate) fn gradient(r: Rect, from: u32, to: u32) -> Paint<'static> {
     let mut p = Paint::default();
     p.anti_alias = true;
     // Diagonal, matching the wallpaper capsules.
@@ -286,7 +286,7 @@ fn gradient(r: Rect, from: u32, to: u32) -> Paint<'static> {
 /// Draw an icon centred in `r`, sized to it. Stroked paths rather than filled
 /// masks — they stay crisp at any size and read far better than the SDF glyphs
 /// this replaced.
-fn icon(pm: &mut Pixmap, r: Rect, which: Icon, color: Color) {
+pub(crate) fn icon(pm: &mut Pixmap, r: Rect, which: Icon, color: Color) {
     let (cx, cy) = (r.left() + r.width() * 0.5, r.top() + r.height() * 0.5);
     let s = r.width() / 32.0; // design grid is 32px
     let paint = solid(color);

@@ -116,7 +116,12 @@ pub fn scan() -> Vec<App> {
             if !seen.insert(file.to_string()) {
                 continue;
             }
-            if let Some(app) = parse(&path) {
+            if let Some(mut app) = parse(&path) {
+                if hidden_helper(&app.name) {
+                    continue;
+                }
+                app.name = polish(&app.name);
+                app.key = app.name.to_lowercase();
                 apps.push(app);
             }
         }
@@ -169,5 +174,31 @@ pub fn display_name(app_id: &str, title: &str) -> String {
         Some(name) => format!("{name} — {title}"),
         None if title.is_empty() => app_id.to_string(),
         None => title.to_string(),
+    }
+}
+
+/// Entries that exist to be launched by something else, not by a person.
+///
+/// foot ships three desktop files — the terminal, and a client and a server for
+/// its daemon mode. Two of them in a menu are just noise.
+fn hidden_helper(name: &str) -> bool {
+    let n = name.to_lowercase();
+    n.ends_with(" server") || n.ends_with(" client") || n.ends_with(" (daemon)")
+}
+
+/// A menu label, rather than a program name.
+///
+/// Packages name their desktop entries after their binaries often enough that
+/// a menu built straight from them reads like a directory listing. Only the
+/// cases that actually come up are renamed; everything else is left alone,
+/// because guessing at names is how you end up mislabelling someone's app.
+fn polish(name: &str) -> String {
+    match name.to_lowercase().as_str() {
+        "foot" => "Terminal".to_string(),
+        "pcmanfm" | "file manager pcmanfm" => "Files".to_string(),
+        "galculator" => "Calculator".to_string(),
+        "mousepad" => "Text Editor".to_string(),
+        "epiphany" | "gnome web" => "Web".to_string(),
+        _ => name.to_string(),
     }
 }

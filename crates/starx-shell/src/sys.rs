@@ -284,3 +284,93 @@ impl SystemInfo {
         }
     }
 }
+
+// ------------------------------------------------------------------- session
+
+/// The account this session belongs to, for the menu header.
+pub fn user_name() -> String {
+    std::env::var("USER")
+        .or_else(|_| std::env::var("LOGNAME"))
+        .unwrap_or_else(|_| "user".into())
+}
+
+pub fn home() -> String {
+    std::env::var("HOME").unwrap_or_else(|_| "/root".into())
+}
+
+/// The standard folders, filtered to the ones that exist. Offering a shortcut
+/// to a directory that is not there is the same mistake as a switch that does
+/// nothing.
+pub fn places() -> Vec<(String, String)> {
+    let home = home();
+    let mut out: Vec<(String, String)> =
+        ["Documents", "Pictures", "Music", "Downloads"]
+            .iter()
+            .map(|dir| (dir.to_string(), format!("{home}/{dir}")))
+            .filter(|(_, path)| std::path::Path::new(path).is_dir())
+            .take(3)
+            .collect();
+
+    // Home always exists, and a card with nothing in it reads as broken rather
+    // than as empty. It goes first when there is room, last when there is not.
+    if out.len() < 3 {
+        out.insert(0, ("Home".to_string(), home));
+    }
+    out
+}
+
+/// A file the user touched recently, and how long ago.
+pub struct Recent {
+    pub name: String,
+    pub path: String,
+    pub ago: String,
+}
+
+fn ago(secs: u64) -> String {
+    match secs {
+        s if s < 90 => "just now".to_string(),
+        s if s < 3600 => format!("{} minute(s) ago", s / 60),
+        s if s < 86400 => format!("{} hour(s) ago", s / 3600),
+        s => format!("{} day(s) ago", s / 86400),
+    }
+}
+
+/// The most recently modified files across the usual folders.
+///
+/// Read from the filesystem rather than from a recently-used database: nothing
+/// on this system writes one yet, and a list that is empty because the
+/// bookkeeping is missing looks identical to a list that is honestly empty.
+pub fn recent_files(limit: usize) -> Vec<Recent> {
+    let home = home();
+    let mut found: Vec<(std::time::SystemTime, String, String)> = Vec::new();
+
+    for dir in ["Documents", "Downloads", "Pictures", "Desktop", ""] {
+        let path = if dir.is_empty() { home.clone() } else { format!("{home}/{dir}") };
+        let Ok(entries) = std::fs::read_dir(&path) else { continue };
+        for e in entries.flatten() {
+            let Ok(meta) = e.metadata() else { continue };
+            if !meta.is_file() {
+                continue;
+            }
+            let Some(name) = e.file_name().to_str().map(str::to_string) else { continue };
+            // Dotfiles are configuration, not documents.
+            if name.starts_with('.') {
+                continue;
+            }
+            let Ok(modified) = meta.modified() else { continue };
+            found.push((modified, name, e.path().to_string_lossy().into_owned()));
+        }
+    }
+
+    found.sort_by(|a, b| b.0.cmp(&a.0));
+    let now = std::time::SystemTime::now();
+    found
+        .into_iter()
+        .take(limit)
+        .map(|(t, name, path)| Recent {
+            name,
+            path,
+            ago: ago(now.duration_since(t).map(|d| d.as_secs()).unwrap_or(0)),
+        })
+        .collect()
+}
