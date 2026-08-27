@@ -179,6 +179,9 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     state.seat.add_pointer();
     // Start the pointer somewhere visible rather than in the corner.
     state.pointer_loc = (width as f64 / 2.0, height as f64 / 2.0).into();
+    // This backend owns the display, so ending the session means the machine
+    // powers off rather than a window closing.
+    state.nested = false;
 
     // --- the display pipeline ----------------------------------------------
     let allocator = GbmAllocator::new(
@@ -311,6 +314,11 @@ impl Data {
         self.starx.supervise_bar();
         self.starx.space.refresh();
         layer_map_for_output(&self.output).cleanup();
+
+        if self.starx.quit {
+            self.running = false;
+            return;
+        }
 
         if self.active && !self.awaiting_flip {
             self.render();

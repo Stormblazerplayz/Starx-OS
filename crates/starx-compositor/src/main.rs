@@ -156,6 +156,7 @@ const SYM_1: u32 = 0x0031;
 const SYM_Q: u32 = 0x0071;
 const SYM_F: u32 = 0x0066;
 const SYM_I: u32 = 0x0069;
+const SYM_Q_UPPER: u32 = 0x0051;
 
 /// The window's entry in the published toplevel list, so the shell can show it.
 struct Published {
@@ -193,6 +194,9 @@ enum Action {
     /// Ask the shell to open its settings panel. Same division of labour: the
     /// shell owns the panel, the compositor owns the key that summons it.
     OpenSettings,
+    /// End the session. What that means depends on the backend, which is why
+    /// the shell asks for it rather than deciding.
+    Quit,
 }
 
 /// Where a snap puts the focused window.
@@ -239,6 +243,14 @@ struct Starx {
     drag: Option<Drag>,
     pending: Vec<Action>,
     spawned: usize,
+    /// Set when the session should end. The loop checks it rather than exiting
+    /// from wherever the request arrived, so the frame in progress finishes and
+    /// clients are flushed before the socket goes away.
+    quit: bool,
+    /// True when Starx is a window inside another compositor. Nested, quitting
+    /// means closing that window; on real hardware it means powering the
+    /// machine off, and confusing the two would shut down the host.
+    nested: bool,
 }
 
 impl Starx {
@@ -350,6 +362,10 @@ impl Starx {
             // Verbs that address the session rather than a window.
             if msg == "settings" {
                 self.pending.push(Action::OpenSettings);
+                continue;
+            }
+            if msg == "quit" {
+                self.pending.push(Action::Quit);
                 continue;
             }
             let Some((verb, id)) = msg.split_once(' ') else { continue };
@@ -1143,6 +1159,8 @@ fn new_session() -> Result<Session, Box<dyn std::error::Error>> {
         drag: None,
         pending: Vec::new(),
         spawned: 0,
+        quit: false,
+        nested: true,
     };
 
     Ok(Session { display, state, listener, output })
@@ -1188,7 +1206,13 @@ fn handle_input<B: InputBackend>(
                                 state.pending.push(Action::CloseFocused);
                                 return FilterResult::Intercept(());
                             }
-                            SYM_I => {
+                            // Shift+Super+Q: leave Starx entirely, as
+                            // opposed to Super+Q which closes a window.
+                            SYM_Q_UPPER => {
+                                state.pending.push(Action::Quit);
+                                return FilterResult::Intercept(());
+                                }
+                                SYM_I => {
                                 state.pending.push(Action::OpenSettings);
                                 return FilterResult::Intercept(());
                             }
@@ -1390,6 +1414,23 @@ fn apply_actions(state: &mut Starx) {
                     let surface = next.wl_surface().map(|s| s.into_owned());
                     if let (Some(kb), Some(sf)) = (kb, surface) {
                         kb.set_focus(state, Some(sf), SERIAL_COUNTER.next_serial());
+                    }
+                }
+            }
+            Action::Quit => {
+                if state.nested {
+                    // A window inside someone else's compositor: closing it is
+                    // all that ending the session can mean.
+                    state.quit = true;
+                } else {
+                    // Real hardware. systemctl first, because that is what is
+                    // running on the ISO.
+                    for (cmd, args) in
+                        [("systemctl", &["poweroff"][..]), ("poweroff", &[])]
+                    {
+                        if std::process::Command::new(cmd).args(args).spawn().is_ok() {
+                            break;
+                        }
                     }
                 }
             }
@@ -1599,6 +1640,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 output.set_preferred(mode);
             }
 
+            // The X on the window Starx runs in. Without this the only way
+            // out of a nested session was to kill the process.
+            WinitEvent::CloseRequested => state.quit = true,
+
             WinitEvent::Input(event) => {
                 handle_input(&mut state, &keyboard, &pointer, backend.window_size().to_logical(1), event)
             }
@@ -1608,6 +1653,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         });
 
         if let PumpStatus::Exit(_) = status {
+            return Ok(());
+        }
+        if state.quit {
+            println!("[starx] shutting down");
+            display.flush_clients()?;
             return Ok(());
         }
 

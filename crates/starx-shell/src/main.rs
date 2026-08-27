@@ -843,15 +843,14 @@ impl Shell {
                 self.toggle_menu(qh);
             }
             menu::Hit::Power => {
-                // The one action here that ends the session. systemctl first,
-                // because on the ISO that is what is actually running.
-                for (cmd, args) in [("systemctl", &["poweroff"][..]), ("poweroff", &[])] {
-                    let mut c = Command::new(cmd);
-                    c.args(args);
-                    if c.spawn().is_ok() {
-                        break;
-                    }
+                // Ask the compositor rather than running poweroff here. The
+                // shell cannot tell whether Starx owns the machine or is a
+                // window inside another desktop, and running poweroff in the
+                // second case would try to shut down the host.
+                if let Some(ctl) = self.ctl.as_ref() {
+                    let _ = ctl.send(b"quit");
                 }
+                self.toggle_menu(qh);
             }
         }
     }
