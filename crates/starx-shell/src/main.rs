@@ -42,6 +42,7 @@ use wayland_client::{
 
 mod apps;
 mod render;
+mod settings;
 mod sys;
 mod text;
 
@@ -104,6 +105,26 @@ struct Shell {
     scroll: usize,
     menu_cursor: Option<(f64, f64)>,
 
+    /// The settings panel, present only while open — same reasoning as the
+    /// menu above: a hidden layer surface still takes input.
+    settings: Option<LayerSurface>,
+    settings_ready: bool,
+    page: settings::Page,
+    theme: settings::Theme,
+    /// Read when the panel opens, not continuously. Uptime is the only field
+    /// that drifts, and a panel that repaints once a second to age a number is
+    /// a worse trade than one that is right when you open it.
+    sysinfo: sys::SystemInfo,
+    settings_cursor: Option<(f64, f64)>,
+    settings_hover: Option<settings::Hit>,
+    /// Set from the control socket and acted on in draw(): poll_focus has no
+    /// QueueHandle, and creating a surface needs one.
+    pending_settings: bool,
+    /// The output's resolution. Not self.width/self.height — those are the
+    /// bar's own surface, which is a strip, and reporting them as the screen
+    /// size would be a confidently wrong number.
+    screen: Option<(i32, i32)>,
+
     text: Text,
     stats: Stats,
     /// Resolved program path per launcher, None when nothing matched.
@@ -127,6 +148,20 @@ fn main() {
     // ever visible inside a running compositor, so this is the only way to
     // inspect its output directly - including from CI or a headless shell.
     let args: Vec<String> = std::env::args().collect();
+    // --snapshot-settings <path> [page]: the panel, without a compositor. The
+    // same reason the bar and menu have one — a layout is easier to judge from
+    // a file than from a screen you have to reproduce first.
+    if let Some(i) = args.iter().position(|a| a == "--snapshot-settings") {
+        let path = args.get(i + 1).cloned().unwrap_or_else(|| "settings.png".into());
+        let page = match args.get(i + 2).map(String::as_str) {
+            Some("display") => settings::Page::Display,
+            Some("network") => settings::Page::Network,
+            Some("appearance") => settings::Page::Appearance,
+            _ => settings::Page::About,
+        };
+        snapshot_settings(&path, page);
+        return;
+    }
     if args.iter().any(|a| a == "--snapshot-menu") {
         snapshot_menu(
             args.iter()
@@ -201,6 +236,16 @@ fn main() {
         sel: 0,
         scroll: 0,
         menu_cursor: None,
+        settings: None,
+        settings_ready: false,
+        page: settings::Page::About,
+        theme: settings::Theme::load(),
+        sysinfo: sys::SystemInfo::read(),
+        settings_cursor: None,
+        settings_hover: None,
+        pending_settings: false,
+        screen: None,
+
         text,
         stats: Stats::new(),
         resolved: LAUNCHERS.iter().map(|l| sys::resolve(l.execs)).collect(),
@@ -233,6 +278,28 @@ fn main() {
     }
 }
 
+/// Render the settings panel to a PNG.
+fn snapshot_settings(path: &str, page: settings::Page) {
+    let Some(mut text) = Text::new() else {
+        eprintln!("[shell] no usable font");
+        std::process::exit(1);
+    };
+    let (w, h) = (settings::W as u32, settings::H as u32);
+    let mut pm = Pixmap::new(w, h).expect("pixmap");
+    // Opaque behind the panel: its own background is translucent, and contrast
+    // cannot be judged against transparency.
+    pm.fill(tiny_skia::Color::from_rgba8(30, 31, 41, 255));
+
+    let info = sys::SystemInfo::read();
+    let theme = settings::Theme::load();
+    settings::draw(&mut pm, &mut text, page, &info, &theme, "1280 x 800", None);
+
+    match pm.save_png(path) {
+        Ok(()) => println!("[shell] wrote {path} ({w}x{h})"),
+        Err(e) => eprintln!("[shell] could not write {path}: {e}"),
+    }
+}
+
 /// Render the application menu to a PNG, with a sample query typed in.
 fn snapshot_menu(path: &str) {
     let Some(mut text) = Text::new() else {
@@ -247,7 +314,10 @@ fn snapshot_menu(path: &str) {
     // Composited over the wallpaper charcoal: the menu is translucent, so its
     // contrast cannot be judged against transparency.
     pm.fill(tiny_skia::Color::from_rgba8(30, 31, 41, 255));
-    render::draw_menu(&mut pm, &mut text, &hits, query, 0, 0, None);
+    render::draw_menu(
+        &mut pm, &mut text, &hits, query, 0, 0, None,
+        settings::Theme::load().accent_color(),
+    );
 
     match pm.save_png(path) {
         Ok(()) => println!("[shell] wrote {path} ({} apps)", hits.len()),
@@ -278,10 +348,10 @@ fn snapshot(path: &str) {
     };
     let mut stats = Stats::new();
     stats.refresh();
-    let (clock, date) = sys::clock();
+    let (clock, date) = sys::clock(settings::Theme::load().clock24);
 
     let wins = vec![
-        WinEntry { title: "foot".into(), id: "1".into(), focused: true },
+        WinEntry { title: "Terminal".into(), id: "1".into(), focused: true },
         WinEntry { title: "Epiphany — Starx".into(), id: "2".into(), focused: false },
     ];
 
@@ -294,7 +364,10 @@ fn snapshot(path: &str) {
     pm.fill(tiny_skia::Color::from_rgba8(30, 31, 41, 255));
     let available: Vec<bool> =
         LAUNCHERS.iter().map(|l| sys::resolve(l.execs).is_some()).collect();
-    render::draw(&mut pm, &mut text, &layout, &stats, &clock, &date, &wins, None, &available);
+    render::draw(
+        &mut pm, &mut text, &layout, &stats, &clock, &date, &wins, None, &available,
+        settings::Theme::load().accent_color(),
+    );
 
     // Optional integer magnification, nearest-neighbour: shows exactly the
     // pixels the user sees, just large enough to judge 32px icon detail.
@@ -381,6 +454,7 @@ impl Shell {
         let mut buf = [0u8; 256];
         let mut changed = false;
         let mut launch = None;
+        let mut open_settings = false;
         while let Ok(n) = ctl.recv(&mut buf) {
             if n == 0 {
                 break;
@@ -391,6 +465,8 @@ impl Shell {
                     self.focused = id.to_string();
                     changed = true;
                 }
+            } else if msg == "settings" {
+                open_settings = true;
             } else if let Some(n) = msg.strip_prefix("launch ") {
                 // The compositor owns the keybinding; the shell owns the
                 // launcher list, so it does the spawning.
@@ -401,6 +477,9 @@ impl Shell {
         }
         if let Some(i) = launch {
             self.spawn(i);
+        }
+        if open_settings {
+            self.pending_settings = true;
         }
         changed
     }
@@ -448,14 +527,131 @@ impl Shell {
         self.menu = Some(menu);
     }
 
+    /// Record the output's resolution, preferring the mode the display is
+    /// actually running over any logical size a scale factor may have derived.
+    fn note_output(&mut self, o: &wl_output::WlOutput) {
+        let Some(info) = self.output_state.info(o) else { return };
+        self.screen = info
+            .modes
+            .iter()
+            .find(|m| m.current)
+            .map(|m| m.dimensions)
+            .or(info.logical_size);
+    }
+
+    /// Open or close the settings panel.
+    fn toggle_settings(&mut self, qh: &QueueHandle<Self>) {
+        if self.settings.take().is_some() {
+            self.settings_ready = false;
+            self.settings_cursor = None;
+            self.settings_hover = None;
+            return;
+        }
+
+        // Re-read on open. Uptime and the address both change while Starx runs.
+        self.sysinfo = sys::SystemInfo::read();
+
+        let surface = self.compositor.create_surface(qh);
+        let panel = self.layer_shell.create_layer_surface(
+            qh,
+            surface,
+            Layer::Overlay,
+            Some("starx-settings"),
+            None,
+        );
+        // No anchor: the compositor centres a layer surface that asks for no
+        // edge, which is where a settings panel belongs.
+        panel.set_size(settings::W as u32, settings::H as u32);
+        panel.set_keyboard_interactivity(KeyboardInteractivity::Exclusive);
+        panel.set_exclusive_zone(0);
+        panel.commit();
+        self.settings = Some(panel);
+    }
+
+    fn draw_settings(&mut self, _qh: &QueueHandle<Self>) {
+        let Some(panel) = self.settings.as_ref() else { return };
+        if !self.settings_ready {
+            return;
+        }
+        let (w, h) = (settings::W as u32, settings::H as u32);
+        let Ok((buffer, canvas)) =
+            self.pool
+                .create_buffer(w as i32, h as i32, w as i32 * 4, wl_shm::Format::Argb8888)
+        else {
+            return;
+        };
+
+        let display = match self.screen {
+            Some((w, h)) => format!("{w} x {h}"),
+            None => "unknown".to_string(),
+        };
+        let mut pm = Pixmap::new(w, h).expect("pixmap");
+        settings::draw(
+            &mut pm,
+            &mut self.text,
+            self.page,
+            &self.sysinfo,
+            &self.theme,
+            &display,
+            self.settings_hover,
+        );
+
+        for (dst, src) in canvas.chunks_exact_mut(4).zip(pm.data().chunks_exact(4)) {
+            dst[0] = src[2];
+            dst[1] = src[1];
+            dst[2] = src[0];
+            dst[3] = src[3];
+        }
+
+        let surface = panel.wl_surface();
+        surface.damage_buffer(0, 0, w as i32, h as i32);
+        if buffer.attach_to(surface).is_ok() {
+            panel.commit();
+        }
+    }
+
+    /// Act on a click inside the settings panel.
+    fn settings_click(&mut self, hit: settings::Hit, qh: &QueueHandle<Self>) {
+        match hit {
+            settings::Hit::Close => self.toggle_settings(qh),
+            settings::Hit::Nav(i) => {
+                if let Some(p) = settings::Page::ALL.get(i) {
+                    self.page = *p;
+                }
+            }
+            settings::Hit::Accent(i) => {
+                if let Some((_, rgb)) = settings::ACCENTS.get(i) {
+                    self.theme.accent = *rgb;
+                    self.theme.save();
+                    // The bar draws in the accent too, so it has to repaint.
+                    self.sig.clear();
+                }
+            }
+            settings::Hit::ClockFormat => {
+                self.theme.clock24 = !self.theme.clock24;
+                self.theme.save();
+                self.sig.clear();
+            }
+        }
+    }
+
     fn launch_selected(&mut self, qh: &QueueHandle<Self>) {
         let hits = apps::filter(&self.apps, &self.query);
         let Some(app) = hits.get(self.sel).copied().cloned() else { return };
 
+        // Settings is not a program, so it cannot be spawned like one. The
+        // menu is still the right place to find it — that is where anyone
+        // would look.
+        if app.argv.first().map(String::as_str) == Some(settings::MENU_ENTRY) {
+            self.toggle_menu(qh);
+            self.toggle_settings(qh);
+            return;
+        }
+
         let mut cmd = if app.terminal {
             // Terminal apps need an emulator to live in.
             let mut c = Command::new("foot");
-            c.arg("-e");
+            c.args(["-T", "Terminal", "-e"]);
             for a in &app.argv {
                 c.arg(a);
             }
@@ -503,7 +699,10 @@ impl Shell {
             .filter(|row| self.scroll + row < hits.len());
 
         let mut pm = Pixmap::new(w, h).expect("pixmap");
-        render::draw_menu(&mut pm, &mut self.text, &hits, &self.query, self.sel, self.scroll, hover);
+        let accent = self.theme.accent_color();
+        render::draw_menu(
+            &mut pm, &mut self.text, &hits, &self.query, self.sel, self.scroll, hover, accent,
+        );
 
         for (dst, src) in canvas.chunks_exact_mut(4).zip(pm.data().chunks_exact(4)) {
             dst[0] = src[2];
@@ -528,7 +727,10 @@ impl Shell {
         }
 
         self.poll_focus();
-        let (clock, date) = sys::clock();
+        if std::mem::take(&mut self.pending_settings) {
+            self.toggle_settings(qh);
+        }
+        let (clock, date) = sys::clock(self.theme.clock24);
 
         // The protocol lists toplevels but says nothing about focus, so the
         // compositor reports it separately over the control socket.
@@ -538,7 +740,7 @@ impl Shell {
             .iter()
             .filter_map(|t| self.toplevels.info(t))
             .map(|i| WinEntry {
-                title: if i.title.is_empty() { i.app_id.clone() } else { i.title.clone() },
+                title: apps::display_name(&i.app_id, &i.title),
                 focused: !self.focused.is_empty() && i.identifier == self.focused,
                 id: i.identifier.clone(),
             })
@@ -600,6 +802,7 @@ impl Shell {
             &wins,
             self.hover,
             &available,
+            self.theme.accent_color(),
         );
 
         // tiny-skia is premultiplied RGBA; wl_shm Argb8888 is premultiplied
@@ -695,6 +898,11 @@ impl LayerShellHandler for Shell {
             self.draw_menu(qh);
             return;
         }
+        if self.settings.as_ref().is_some_and(|p| p.wl_surface() == layer.wl_surface()) {
+            self.settings_ready = true;
+            self.draw_settings(qh);
+            return;
+        }
         if configure.new_size.0 > 0 {
             self.width = configure.new_size.0;
         }
@@ -720,7 +928,27 @@ impl PointerHandler for Shell {
     ) {
         let mut clicked = None;
         let mut menu_click = None;
+        let mut settings_click = None;
         for e in events {
+            // The settings panel is its own surface, with its own coordinates.
+            if self.settings.as_ref().is_some_and(|p| &e.surface == p.wl_surface()) {
+                match e.kind {
+                    PointerEventKind::Enter { .. } | PointerEventKind::Motion { .. } => {
+                        self.settings_cursor = Some(e.position);
+                        self.settings_hover =
+                            settings::hit(e.position.0, e.position.1, self.page);
+                    }
+                    PointerEventKind::Leave { .. } => {
+                        self.settings_cursor = None;
+                        self.settings_hover = None;
+                    }
+                    PointerEventKind::Release { button, .. } if button == 0x110 => {
+                        settings_click = settings::hit(e.position.0, e.position.1, self.page);
+                    }
+                    _ => {}
+                }
+                continue;
+            }
             // The menu is a separate surface with its own coordinate space.
             if self.menu.as_ref().is_some_and(|m| &e.surface == m.wl_surface()) {
                 match e.kind {
@@ -763,6 +991,12 @@ impl PointerHandler for Shell {
             Some(Target::Window(i)) => self.focus_window(i),
             None => {}
         }
+        if let Some(hit) = settings_click {
+            self.settings_click(hit, qh);
+            self.draw_settings(qh);
+            self.draw(qh);
+            return;
+        }
         if let Some(row) = menu_click {
             self.sel = self.scroll + row;
             self.launch_selected(qh);
@@ -771,6 +1005,7 @@ impl PointerHandler for Shell {
         }
 
         // Hover changed the frame's contents, so repaint.
+        self.draw_settings(qh);
         self.draw_menu(qh);
         self.draw(qh);
     }
@@ -830,8 +1065,12 @@ impl OutputHandler for Shell {
     fn output_state(&mut self) -> &mut OutputState {
         &mut self.output_state
     }
-    fn new_output(&mut self, _c: &Connection, _qh: &QueueHandle<Self>, _o: wl_output::WlOutput) {}
-    fn update_output(&mut self, _c: &Connection, _qh: &QueueHandle<Self>, _o: wl_output::WlOutput) {}
+    fn new_output(&mut self, _c: &Connection, _qh: &QueueHandle<Self>, o: wl_output::WlOutput) {
+        self.note_output(&o);
+    }
+    fn update_output(&mut self, _c: &Connection, _qh: &QueueHandle<Self>, o: wl_output::WlOutput) {
+        self.note_output(&o);
+    }
     fn output_destroyed(&mut self, _c: &Connection, _qh: &QueueHandle<Self>, _o: wl_output::WlOutput) {}
 }
 
@@ -866,6 +1105,14 @@ impl KeyboardHandler for Shell {
         _serial: u32,
         event: KeyEvent,
     ) {
+        // The panel takes keyboard focus while open, so it answers first.
+        if self.settings.is_some() {
+            if event.keysym == Keysym::Escape {
+                self.toggle_settings(qh);
+                self.draw(qh);
+            }
+            return;
+        }
         if self.menu.is_none() {
             return;
         }

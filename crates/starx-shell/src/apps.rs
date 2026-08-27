@@ -93,6 +93,15 @@ fn parse(path: &std::path::Path) -> Option<App> {
 /// Earlier directories win on filename collision, so a user's own entry
 /// overrides the system one — the freedesktop precedence rule.
 pub fn scan() -> Vec<App> {
+    // Starx's own settings, which have no .desktop file because they are not a
+    // program. Listed first so it is findable the way everything else is.
+    let mut out = vec![App {
+        name: "Settings".to_string(),
+        argv: vec![crate::settings::MENU_ENTRY.to_string()],
+        terminal: false,
+        key: "settings".to_string(),
+    }];
+
     let mut seen = HashSet::new();
     let mut apps = Vec::new();
 
@@ -114,7 +123,10 @@ pub fn scan() -> Vec<App> {
     }
 
     apps.sort_by(|a, b| a.key.cmp(&b.key));
-    apps
+    // Settings stays at the top rather than sorting into the S's: it is part of
+    // Starx, not something that happens to be installed.
+    out.extend(apps);
+    out
 }
 
 /// Apps whose name contains `query`, case-insensitively.
@@ -129,4 +141,33 @@ pub fn filter<'a>(apps: &'a [App], query: &str) -> Vec<&'a App> {
     let mut hits: Vec<&App> = apps.iter().filter(|a| a.key.contains(&q)).collect();
     hits.sort_by_key(|a| !a.key.starts_with(&q));
     hits
+}
+
+/// A window's name as a desktop should show it.
+///
+/// Programs are free to title their windows after themselves, and several do —
+/// "foot" is a terminal, not a label anyone wants on their screen. Titling the
+/// ones Starx launches is the real fix; this catches the rest, including
+/// anything started from a shell prompt.
+pub fn display_name(app_id: &str, title: &str) -> String {
+    // The trailing segment of a reverse-DNS app id: org.gnome.Epiphany -> epiphany.
+    let key = app_id.rsplit('.').next().unwrap_or(app_id).to_lowercase();
+
+    let friendly = match key.as_str() {
+        "foot" | "alacritty" | "kitty" | "xterm" | "urxvt" | "wezterm" => Some("Terminal"),
+        "pcmanfm" | "nautilus" | "thunar" | "nemo" => Some("Files"),
+        "galculator" | "gnome-calculator" | "kcalc" => Some("Calculator"),
+        "mousepad" | "gedit" | "gnome-text-editor" | "kate" => Some("Text Editor"),
+        _ => None,
+    };
+
+    match friendly {
+        // A terminal's title is usually the running command, which is worth
+        // keeping when it says something; "foot" is not.
+        Some(name) if title.is_empty() || title.eq_ignore_ascii_case(&key) => name.to_string(),
+        Some(name) if title.eq_ignore_ascii_case(name) => name.to_string(),
+        Some(name) => format!("{name} — {title}"),
+        None if title.is_empty() => app_id.to_string(),
+        None => title.to_string(),
+    }
 }

@@ -74,7 +74,9 @@ pub const LAUNCHERS: &[Launcher] = &[
     Launcher {
         label: "Terminal",
         execs: &["foot", "alacritty", "kitty", "xterm"],
-        args: &[], env: &[],
+        // -T so the window is called Terminal rather than whichever of these
+        // happened to be installed. All four accept it.
+        args: &["-T", "Terminal"], env: &[],
         icon: Icon::Terminal, from: 0x22d3ee, to: 0x0ea5e9,
     },
     Launcher {
@@ -229,7 +231,7 @@ fn rgb(hex: u32) -> Color {
 
 /// Rounded rectangle as a path. Corner arcs use the standard circular cubic
 /// constant, so they are visually indistinguishable from true quarter circles.
-fn round_rect(r: Rect, radius: f32) -> Option<tiny_skia::Path> {
+pub(crate) fn round_rect(r: Rect, radius: f32) -> Option<tiny_skia::Path> {
     const K: f32 = 0.552_284_75;
     let rad = radius.min(r.width() * 0.5).min(r.height() * 0.5);
     let c = rad * K;
@@ -249,11 +251,11 @@ fn round_rect(r: Rect, radius: f32) -> Option<tiny_skia::Path> {
     p.finish()
 }
 
-fn fill(pm: &mut Pixmap, path: &tiny_skia::Path, paint: &Paint) {
+pub(crate) fn fill(pm: &mut Pixmap, path: &tiny_skia::Path, paint: &Paint) {
     pm.fill_path(path, paint, FillRule::Winding, Transform::identity(), None);
 }
 
-fn solid(color: Color) -> Paint<'static> {
+pub(crate) fn solid(color: Color) -> Paint<'static> {
     let mut p = Paint::default();
     p.set_color(color);
     p.anti_alias = true;
@@ -372,6 +374,7 @@ pub fn draw(
     wins: &[WinEntry],
     hover: Option<Target>,
     available: &[bool],
+    accent: Color,
 ) {
     pm.fill(Color::TRANSPARENT);
 
@@ -469,7 +472,12 @@ pub fn draw(
     for (i, (w, r)) in wins.iter().zip(&layout.windows).enumerate() {
         let hot = hover == Some(Target::Window(i));
         let bg = if w.focused {
-            Color::from_rgba8(96, 165, 250, if hot { 84 } else { 62 })
+            Color::from_rgba8(
+                (accent.red() * 255.0) as u8,
+                (accent.green() * 255.0) as u8,
+                (accent.blue() * 255.0) as u8,
+                if hot { 84 } else { 62 },
+            )
         } else {
             Color::from_rgba8(255, 255, 255, if hot { 34 } else { 16 })
         };
@@ -477,7 +485,7 @@ pub fn draw(
             fill(pm, &p, &solid(bg));
         }
 
-        let dot_c = Color::from_rgba8(96, 165, 250, 255);
+        let dot_c = accent;
         if let Some(p) = round_rect(
             Rect::from_xywh(r.left() + 10.0, r.top() + r.height() * 0.5 - 3.0, 6.0, 6.0).unwrap(),
             3.0,
@@ -589,6 +597,7 @@ pub fn draw_menu(
     sel: usize,
     scroll: usize,
     hover: Option<usize>,
+    accent: Color,
 ) {
     pm.fill(Color::TRANSPARENT);
     let panel = Rect::from_xywh(0.0, 0.0, MENU_W, MENU_H).unwrap();
@@ -635,7 +644,7 @@ pub fn draw_menu(
         if let Some(c) = Rect::from_xywh(search.left() + 13.0 + w, search.top() + 10.0, 1.6, 18.0)
             .and_then(|r| round_rect(r, 0.8))
         {
-            fill(pm, &c, &solid(Color::from_rgba8(96, 165, 250, 255)));
+            fill(pm, &c, &solid(accent));
         }
     }
 
@@ -665,7 +674,12 @@ pub fn draw_menu(
         if selected || hovered {
             let a = if selected { 70 } else { 30 };
             if let Some(p) = round_rect(r, 8.0) {
-                fill(pm, &p, &solid(Color::from_rgba8(96, 165, 250, a)));
+                fill(pm, &p, &solid(Color::from_rgba8(
+                    (accent.red() * 255.0) as u8,
+                    (accent.green() * 255.0) as u8,
+                    (accent.blue() * 255.0) as u8,
+                    a,
+                )));
             }
         }
 

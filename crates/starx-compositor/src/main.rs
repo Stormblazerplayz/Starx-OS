@@ -94,6 +94,11 @@ const SOCKET_BASE: &str = "starx";
 const GROUND: Color32F = Color32F::new(0.016, 0.071, 0.059, 1.0);
 
 const TERMINAL: &str = "foot";
+/// What the terminal should call its window. Left to itself, foot titles the
+/// window "foot", which is a program name leaking into a desktop that has no
+/// business showing it. -T is understood by every terminal in the launcher's
+/// candidate list.
+const TERMINAL_TITLE: &[&str] = &["-T", "Terminal"];
 
 /// Starx own shell bar, built into the same target directory.
 const BAR: &str = "starx-shell";
@@ -147,6 +152,7 @@ const SYM_DOWN: u32 = 0xff54;
 const SYM_1: u32 = 0x0031;
 const SYM_Q: u32 = 0x0071;
 const SYM_F: u32 = 0x0066;
+const SYM_I: u32 = 0x0069;
 
 /// The window's entry in the published toplevel list, so the shell can show it.
 struct Published {
@@ -181,6 +187,9 @@ enum Action {
     /// not know the launcher list — the shell owns it — so this is forwarded
     /// rather than duplicated.
     LaunchNth(usize),
+    /// Ask the shell to open its settings panel. Same division of labour: the
+    /// shell owns the panel, the compositor owns the key that summons it.
+    OpenSettings,
 }
 
 /// Where a snap puts the focused window.
@@ -301,7 +310,7 @@ impl Starx {
     fn drain_control(&mut self) {
         // Read everything pending first: acting on a command needs &mut self,
         // which cannot coexist with the borrow on self.ctl.
-        let mut msgs: Vec<String> = Vec::new();
+        let mut msgs: Vec<(String, Option<std::os::unix::net::SocketAddr>)> = Vec::new();
         let mut peer = None;
         if let Some(ctl) = self.ctl.as_ref() {
             let mut buf = [0u8; 256];
@@ -310,19 +319,27 @@ impl Starx {
                 if n == 0 {
                     break;
                 }
-                // The shell binds its own address; remember it so focus
-                // changes can be pushed back without a second socket.
-                if addr.as_pathname().is_some() {
+                let msg = String::from_utf8_lossy(&buf[..n]).trim().to_string();
+                // Only "hello" registers a return address. Taking it from any
+                // datagram meant that anything sending a command also became
+                // the shell as far as focus updates were concerned.
+                if msg.starts_with("hello") && addr.as_pathname().is_some() {
                     peer = Some(addr);
+                    continue;
                 }
-                msgs.push(String::from_utf8_lossy(&buf[..n]).trim().to_string());
+                msgs.push((msg, None));
             }
         }
         if peer.is_some() {
             self.shell_addr = peer;
         }
 
-        for msg in msgs {
+        for (msg, _) in msgs {
+            // Verbs that address the session rather than a window.
+            if msg == "settings" {
+                self.pending.push(Action::OpenSettings);
+                continue;
+            }
             let Some((verb, id)) = msg.split_once(' ') else { continue };
 
             let Some(window) = self.window_by_id(id) else { continue };
@@ -377,7 +394,7 @@ impl Starx {
     }
 
     fn spawn_terminal(&mut self) {
-        self.spawn(TERMINAL, &[]);
+        self.spawn(TERMINAL, TERMINAL_TITLE);
     }
 
     /// Restart the shell if it has exited.
@@ -973,6 +990,10 @@ fn handle_input<B: InputBackend>(
                                 state.pending.push(Action::CloseFocused);
                                 return FilterResult::Intercept(());
                             }
+                            SYM_I => {
+                                state.pending.push(Action::OpenSettings);
+                                return FilterResult::Intercept(());
+                            }
                             SYM_F => {
                                 state.pending.push(Action::ToggleMaximize);
                                 return FilterResult::Intercept(());
@@ -1174,6 +1195,15 @@ fn apply_actions(state: &mut Starx) {
                     }
                 }
             }
+            Action::OpenSettings => {
+                if let (Some(ctl), Some(addr)) =
+                    (state.ctl.as_ref(), state.shell_addr.as_ref())
+                {
+                    if let Some(path) = addr.as_pathname() {
+                        let _ = ctl.send_to(b"settings", path);
+                    }
+                }
+            }
             Action::LaunchNth(i) => {
                 if let (Some(ctl), Some(addr)) =
                     (state.ctl.as_ref(), state.shell_addr.as_ref())
@@ -1329,7 +1359,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("[starx] WAYLAND_DISPLAY={}  output {}x{}", state.socket, mode.size.w, mode.size.h);
     println!(
         "[starx] Super+Return new terminal | Super+Q close | Super+F maximize\n\
-         [starx] Super+1..5 launch | Alt+Tab cycle | Super+arrows snap"
+         [starx] Super+1..5 launch | Super+I settings | Alt+Tab cycle | Super+arrows snap"
     );
     state.spawn_bar();
     state.spawn_terminal();
@@ -1451,11 +1481,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             // Frame callbacks go out regardless of whether we presented — they
             // are what drives a client's own animation, and the shell clock
             // stops ticking without them.
-            let t = now();
+            let t = std::time::Duration::from_millis(now() as u64);
             for window in state.space.elements() {
-                window.send_frame(&output, std::time::Duration::from_millis(t as u64), None, |_, _| {
-                    Some(output.clone())
-                });
+                window.send_frame(&output, t, None, |_, _| Some(output.clone()));
+            }
+            // Layer surfaces too. They are not in the Space — the layer map
+            // holds them — so a loop over space.elements() silently leaves the
+            // bar out, and a client with no frame callback simply stops
+            // drawing. That is exactly what happened: one frame at startup and
+            // then a frozen clock for the rest of the session.
+            for layer in layer_map_for_output(&output).layers() {
+                layer.send_frame(&output, t, None, |_, _| Some(output.clone()));
             }
 
             if let Some(stream) = listener.accept()? {

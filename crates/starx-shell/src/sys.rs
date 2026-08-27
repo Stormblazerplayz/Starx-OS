@@ -92,7 +92,7 @@ impl Stats {
 ///
 /// `localtime_r` rather than plain `SystemTime`, so the displayed time is the
 /// machine's timezone and not UTC.
-pub fn clock() -> (String, String) {
+pub fn clock(hour24: bool) -> (String, String) {
     let secs = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs() as libc::time_t)
@@ -102,7 +102,17 @@ pub fn clock() -> (String, String) {
     unsafe { libc::localtime_r(&secs, &mut tm) };
 
     let mut time = String::new();
-    let _ = write!(time, "{:02}:{:02}:{:02}", tm.tm_hour, tm.tm_min, tm.tm_sec);
+    if hour24 {
+        let _ = write!(time, "{:02}:{:02}:{:02}", tm.tm_hour, tm.tm_min, tm.tm_sec);
+    } else {
+        // 0 and 12 both display as 12; the rest wrap.
+        let h = match tm.tm_hour % 12 {
+            0 => 12,
+            h => h,
+        };
+        let suffix = if tm.tm_hour < 12 { "AM" } else { "PM" };
+        let _ = write!(time, "{}:{:02}:{:02} {}", h, tm.tm_min, tm.tm_sec, suffix);
+    }
     let mut date = String::new();
     let _ = write!(date, "{:04}/{:02}/{:02}", tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday);
     (time, date)
@@ -165,4 +175,112 @@ pub fn wayland_only(cmd: &mut std::process::Command) {
         .env("SDL_VIDEODRIVER", "wayland")
         .env("CLUTTER_BACKEND", "wayland")
         .env("MOZ_ENABLE_WAYLAND", "1");
+}
+
+// -------------------------------------------------------------- system info
+
+/// What the Settings panel reports. Every field is read from the running
+/// system — there is no place here for a number nobody measured.
+pub struct SystemInfo {
+    pub os: String,
+    pub kernel: String,
+    pub cpu: String,
+    pub cores: usize,
+    pub mem_total_gb: f32,
+    pub uptime: String,
+    pub compositor: String,
+    pub ip: String,
+    pub gateway_dev: String,
+    pub dns: String,
+}
+
+fn first_value(path: &str, key: &str) -> Option<String> {
+    let text = std::fs::read_to_string(path).ok()?;
+    for line in text.lines() {
+        if let Some(v) = line.strip_prefix(key) {
+            return Some(v.trim().trim_matches('"').to_string());
+        }
+    }
+    None
+}
+
+/// The address this machine would actually use to reach the internet.
+///
+/// A UDP socket that is connected but never written sends no packets; the
+/// kernel still picks a route and binds a local address, which is the honest
+/// answer to "what is my IP" without shelling out to ip(8).
+fn primary_ip() -> String {
+    use std::net::UdpSocket;
+    UdpSocket::bind("0.0.0.0:0")
+        .and_then(|s| {
+            s.connect("1.1.1.1:80")?;
+            s.local_addr()
+        })
+        .map(|a| a.ip().to_string())
+        .unwrap_or_else(|_| "not connected".into())
+}
+
+/// The interface carrying the default route, from the kernel's own table.
+fn default_dev() -> String {
+    let Ok(text) = std::fs::read_to_string("/proc/net/route") else {
+        return "unknown".into();
+    };
+    for line in text.lines().skip(1) {
+        let mut f = line.split_whitespace();
+        let (Some(dev), Some(dest)) = (f.next(), f.next()) else { continue };
+        // Destination 00000000 is the default route.
+        if dest == "00000000" {
+            return dev.to_string();
+        }
+    }
+    "none".into()
+}
+
+fn uptime() -> String {
+    let Ok(text) = std::fs::read_to_string("/proc/uptime") else {
+        return "unknown".into();
+    };
+    let secs = text
+        .split_whitespace()
+        .next()
+        .and_then(|s| s.parse::<f64>().ok())
+        .unwrap_or(0.0) as u64;
+    let (d, h, m) = (secs / 86400, (secs % 86400) / 3600, (secs % 3600) / 60);
+    if d > 0 {
+        format!("{d}d {h}h {m}m")
+    } else if h > 0 {
+        format!("{h}h {m}m")
+    } else {
+        format!("{m}m")
+    }
+}
+
+impl SystemInfo {
+    pub fn read() -> Self {
+        let mem_total_gb = first_value("/proc/meminfo", "MemTotal:")
+            .and_then(|v| v.split_whitespace().next()?.parse::<f32>().ok())
+            .map(|kb| kb / 1024.0 / 1024.0)
+            .unwrap_or(0.0);
+
+        Self {
+            os: first_value("/etc/os-release", "PRETTY_NAME=")
+                .unwrap_or_else(|| "unknown".into()),
+            kernel: std::fs::read_to_string("/proc/sys/kernel/osrelease")
+                .map(|s| s.trim().to_string())
+                .unwrap_or_else(|_| "unknown".into()),
+            cpu: first_value("/proc/cpuinfo", "model name\t:")
+                .or_else(|| first_value("/proc/cpuinfo", "model name :"))
+                .unwrap_or_else(|| "unknown".into()),
+            cores: std::fs::read_to_string("/proc/cpuinfo")
+                .map(|s| s.matches("processor").count())
+                .unwrap_or(0),
+            mem_total_gb,
+            uptime: uptime(),
+            compositor: std::env::var("WAYLAND_DISPLAY").unwrap_or_else(|_| "none".into()),
+            ip: primary_ip(),
+            gateway_dev: default_dev(),
+            dns: first_value("/etc/resolv.conf", "nameserver")
+                .unwrap_or_else(|| "none configured".into()),
+        }
+    }
 }

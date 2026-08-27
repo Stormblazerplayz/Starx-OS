@@ -352,5 +352,10 @@ impl Data {
         for window in self.starx.space.elements() {
             window.send_frame(&output, elapsed, None, |_, _| Some(output.clone()));
         }
+        // And the layer surfaces, which live in the layer map rather than the
+        // Space. Leaving them out freezes the bar after its first frame.
+        for layer in layer_map_for_output(&output).layers() {
+            layer.send_frame(&output, elapsed, None, |_, _| Some(output.clone()));
+        }
     }
 }
