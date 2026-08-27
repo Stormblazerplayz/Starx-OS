@@ -860,6 +860,7 @@ impl Default for RenderCache {
 /// not. Building it here also puts the layer surfaces where the layer map says
 /// they are — Space::render_elements_for_output positions them at the output
 /// origin, which once drew the bar at (0,0) instead of its arranged position.
+
 fn build_elements(
     renderer: &mut GlesRenderer,
     state: &Starx,
