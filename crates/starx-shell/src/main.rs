@@ -336,6 +336,8 @@ impl Shell {
         };
         let mut cmd = Command::new(exec);
         cmd.args(l.args);
+        // Before the launcher's own env, so a launcher can still override it.
+        sys::wayland_only(&mut cmd);
         for (k, v) in l.env {
             let v = sys::expand(v);
             // LD_LIBRARY_PATH must extend, not replace: the compositor sets it
@@ -463,6 +465,7 @@ impl Shell {
             c.args(&app.argv[1..]);
             c
         };
+        sys::wayland_only(&mut cmd);
         match cmd.spawn() {
             Ok(_) => println!("[shell] launched {}", app.name),
             Err(e) => eprintln!("[shell] {} failed: {e}", app.name),

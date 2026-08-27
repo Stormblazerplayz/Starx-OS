@@ -105,6 +105,29 @@ const BAR: &str = "starx-shell";
 /// Both halves of Starx are ours, so a private datagram socket carries the few
 /// verbs the shell needs. It is replaced the moment a standard protocol is
 /// available.
+/// Point a child at Starx, and take away every way of not using it.
+///
+/// Setting WAYLAND_DISPLAY is not enough. Under WSLg the environment also
+/// advertises an X server — DISPLAY=:0, which is a window on Windows — and
+/// every toolkit falls back to it on its own if the Wayland connection does
+/// not work out. The app then opens *outside* the compositor, which looks
+/// like Starx launching something and losing it.
+///
+/// So the fallback is removed rather than merely deprioritised: with no
+/// DISPLAY, a Wayland failure is a visible failure instead of a window on
+/// someone else's desktop.
+fn starx_client_env(cmd: &mut std::process::Command, socket: &str) {
+    cmd.env("WAYLAND_DISPLAY", socket)
+        .env_remove("DISPLAY")
+        .env("XDG_SESSION_TYPE", "wayland")
+        // Each of these is a toolkit that would otherwise choose for itself.
+        .env("GDK_BACKEND", "wayland")
+        .env("QT_QPA_PLATFORM", "wayland")
+        .env("SDL_VIDEODRIVER", "wayland")
+        .env("CLUTTER_BACKEND", "wayland")
+        .env("MOZ_ENABLE_WAYLAND", "1");
+}
+
 fn ctl_path(socket: &str) -> std::path::PathBuf {
     let dir = std::env::var("XDG_RUNTIME_DIR").unwrap_or_else(|_| "/tmp".into());
     std::path::Path::new(&dir).join(format!("{socket}-ctl"))
@@ -395,10 +418,9 @@ impl Starx {
             .map(|p| p.to_string_lossy().into_owned())
             .unwrap_or_else(|| BAR.to_string());
 
-        match std::process::Command::new(&exec)
-            .env("WAYLAND_DISPLAY", &self.socket)
-            .spawn()
-        {
+        let mut cmd = std::process::Command::new(&exec);
+        starx_client_env(&mut cmd, &self.socket);
+        match cmd.spawn() {
             Ok(child) => {
                 println!("[starx] launched {exec}");
                 self.bar = Some(child);
@@ -410,11 +432,10 @@ impl Starx {
     /// Spawn a client against our socket. A missing binary is reported and
     /// otherwise ignored — an uninstalled launcher should not be fatal.
     fn spawn(&mut self, exec: &str, args: &[&str]) {
-        match std::process::Command::new(exec)
-            .args(args)
-            .env("WAYLAND_DISPLAY", &self.socket)
-            .spawn()
-        {
+        let mut cmd = std::process::Command::new(exec);
+        cmd.args(args);
+        starx_client_env(&mut cmd, &self.socket);
+        match cmd.spawn() {
             Ok(_) => {
                 self.spawned += 1;
                 println!("[starx] launched {exec}");

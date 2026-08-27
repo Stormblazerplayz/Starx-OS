@@ -145,3 +145,24 @@ pub fn resolve(candidates: &[&str]) -> Option<String> {
     }
     None
 }
+
+/// Pin a child to Starx, and take away every way of not using it.
+///
+/// The shell inherits WAYLAND_DISPLAY from the compositor, so children would
+/// find Starx anyway — but under WSLg they also inherit DISPLAY=:0, an X
+/// server that is a window on Windows. Every toolkit falls back to it on its
+/// own if Wayland does not work out, and the app then opens outside the
+/// compositor entirely: Starx launches a browser and appears to lose it.
+///
+/// Removing the fallback rather than deprioritising it means a Wayland
+/// failure shows up as a failure, not as a window on another desktop.
+pub fn wayland_only(cmd: &mut std::process::Command) {
+    cmd.env_remove("DISPLAY")
+        .env("XDG_SESSION_TYPE", "wayland")
+        // Each of these is a toolkit that would otherwise choose for itself.
+        .env("GDK_BACKEND", "wayland")
+        .env("QT_QPA_PLATFORM", "wayland")
+        .env("SDL_VIDEODRIVER", "wayland")
+        .env("CLUTTER_BACKEND", "wayland")
+        .env("MOZ_ENABLE_WAYLAND", "1");
+}
