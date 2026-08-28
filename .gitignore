@@ -5,3 +5,7 @@
 # Snapshot previews are build output, not source.
 *-preview.png
 screen.png
+
+# Written by scripts/browser-deps.sh and specific to one machine: it names an
+# absolute path under a home directory.
+.cargo/config.toml

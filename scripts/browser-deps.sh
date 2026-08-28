@@ -78,6 +78,23 @@ for link in "$LIBDIR"/*.so; do
 done
 echo "  $fixed repointed at $SYS"
 
+# Write the paths into the workspace, so plain "cargo build" works afterwards.
+# Without this, adding starx-browser to the workspace breaks the build of
+# everything else: cargo builds every member, and the GTK crates fail their
+# pkg-config probe with an error that mentions nothing about this script.
+say "Configuring cargo"
+mkdir -p .cargo
+cat > .cargo/config.toml <<CARGO
+# Written by scripts/browser-deps.sh. WebKit and GTK are unpacked into a prefix
+# rather than installed, so their .pc files are not where pkg-config looks.
+#
+# Machine-specific by nature: it names an absolute path under a home directory.
+# Re-run the script on another machine rather than copying this file.
+[env]
+PKG_CONFIG_PATH = "${PREFIX}/usr/lib/x86_64-linux-gnu/pkgconfig:${PREFIX}/usr/share/pkgconfig"
+CARGO
+echo "  .cargo/config.toml -> \$PREFIX"
+
 cat <<EOF
 
 Done. Build with:
