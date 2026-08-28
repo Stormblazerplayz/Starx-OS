@@ -89,7 +89,16 @@ pub const LAUNCHERS: &[Launcher] = &[
     Launcher {
         label: "Browser",
         // The tarball under ~/.local/opt needs no root, so it is tried first.
-        execs: &["~/.local/opt/firefox/firefox", "firefox", "epiphany-browser", "chromium"],
+        // Starx's own browser first, then whatever else is around. On the ISO
+        // this is /usr/bin/starx-browser and always resolves.
+        execs: &[
+            "starx-browser",
+            "~/.local/bin/starx-browser",
+            "~/.local/opt/firefox/firefox",
+            "firefox",
+            "epiphany-browser",
+            "chromium",
+        ],
         icons: &[
             "~/.local/opt/firefox/browser/chrome/icons/default/default128.png",
             "firefox",

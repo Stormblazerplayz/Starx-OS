@@ -1,6 +1,11 @@
 [workspace]
 resolver = "2"
-members = ["crates/starx-init", "crates/starx-compositor", "crates/starx-shell"]
+members = [
+    "crates/starx-init",
+    "crates/starx-compositor",
+    "crates/starx-shell",
+    "crates/starx-browser",
+]
 
 [workspace.package]
 version = "0.1.0"
@@ -23,4 +28,7 @@ opt-level = "z"
 opt-level = 3
 
 [profile.release.package.starx-shell]
+opt-level = 3
+
+[profile.release.package.starx-browser]
 opt-level = 3

@@ -47,6 +47,10 @@ mkdir -p "$OUT" "$CACHE"
 # none: without it gdk-pixbuf has no SVG loader, and every icon in the Adwaita
 # theme — which ships as SVG — silently renders as a broken-image triangle.
 #
+# starx-browser needs the engine and the GIO module that gives it TLS. Without
+# the second, every https:// page fails with "TLS support is not available",
+# which reads as a network fault rather than a missing module.
+#
 # systemd-resolved is its own package in Ubuntu 24.04, not part of systemd.
 # Leaving it out gives a system that gets an address and a default route and
 # still resolves nothing, because /etc/resolv.conf points at a stub that never
@@ -68,6 +72,8 @@ ca-certificates
 nano
 less
 foot
+libwebkit2gtk-4.1-0
+glib-networking
 pcmanfm
 mousepad
 galculator

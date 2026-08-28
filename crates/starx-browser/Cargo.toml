@@ -1,0 +1,22 @@
+[package]
+name = "starx-browser"
+description = "Starx browser — Starx's chrome around WebKitGTK"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+# GTK3 rather than GTK4: the runtime is already on the machine and on the ISO,
+# and the mature WebKit binding targets it. None of it is visible to the user —
+# the chrome is drawn from our own CSS and the content area is the engine.
+gtk = "0.18"
+glib = "0.18"
+
+# The engine. This is the one piece of Starx that is not written here, and it
+# could not be: a browser engine is a decade of work by thousands of people.
+# Everything around it is ours.
+webkit2gtk = "2.0"
+
+[[bin]]
+name = "starx-browser"
+path = "src/main.rs"

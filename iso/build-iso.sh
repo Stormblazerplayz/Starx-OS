@@ -36,7 +36,7 @@ KVER=$(basename "$KERNEL" | sed 's/^vmlinuz-//')
 
 # -------------------------------------------------------------------- Starx
 say "Installing Starx"
-for b in starx-compositor starx-shell starx-init; do
+for b in starx-compositor starx-shell starx-init starx-browser; do
     if [ -x "$TARGET/$b" ]; then
         install -Dm755 "$TARGET/$b" "$TREE/usr/bin/$b"
         echo "  $b"
