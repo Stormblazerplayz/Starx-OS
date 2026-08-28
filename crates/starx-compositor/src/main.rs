@@ -1759,6 +1759,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .map_err(|e| format!("wayland source: {e}"))?;
 
     let mut queued: Vec<WinitEvent> = Vec::new();
+    // When the last frame went out, which is what the rate floor is measured
+    // from. Input is still handled the moment it arrives; only drawing waits.
+    let mut last_render = std::time::Instant::now();
     let mut clients = Vec::new();
     let start = std::time::Instant::now();
     let mut shot_frame: u32 = 0;
@@ -1778,10 +1781,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut idle_frames: u32 = 0;
 
     loop {
-        // Sleep here, on the sources, until the budget expires or something
-        // arrives. Damage tracking already decides whether a frame is worth
-        // drawing; this decides how long to wait before asking.
-        let budget = if idle_frames > IDLE_AFTER { IDLE_FRAME } else { FRAME };
+        // Wait on the sources until the next frame is due, or until something
+        // arrives — whichever comes first.
+        //
+        // The timeout is the time remaining until the next frame, not a whole
+        // frame. Waiting a whole one each time removed the rate floor the old
+        // thread::sleep provided: the shell commits when it receives a frame
+        // callback, which wakes the loop, which renders, which sends another
+        // callback. That fed back at about a thousand frames a second.
+        let floor = if idle_frames > IDLE_AFTER { IDLE_FRAME } else { FRAME };
+        let budget = floor.saturating_sub(last_render.elapsed());
         if let Err(e) = event_loop.dispatch(Some(budget), &mut queued) {
             eprintln!("[starx] event loop: {e}");
         }
@@ -1825,11 +1834,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         state.drain_control();
         state.report_focus();
         state.supervise_bar();
-        let presented;
+        let mut presented = false;
         state.space.refresh();
         layer_map_for_output(&output).cleanup();
 
-        {
+        // Draw at most once per frame interval. Input above is handled the
+        // moment it lands; this only paces the drawing, which is what the old
+        // sleep did as a side effect of blocking everything.
+        if last_render.elapsed() >= floor {
+            last_render = std::time::Instant::now();
             let output_size = backend.window_size().to_logical(1);
             let backend_size = backend.window_size();
             // Buffer age tells the damage tracker how stale this buffer is, so
@@ -1903,21 +1916,25 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 layer.send_frame(&output, t, None, |_, _| Some(output.clone()));
             }
 
-            if let Some(stream) = listener.accept()? {
-                clients.push(
-                    display
-                        .handle()
-                        .insert_client(stream, Arc::new(ClientState::default()))?,
-                );
-            }
-
-            display.dispatch_clients(&mut state)?;
-            display.flush_clients()?;
         }
 
         if presented {
             backend.submit(None)?;
         }
+
+        // Outside the frame gate: a client's request is answered as soon as it
+        // arrives, whether or not this pass draws anything. Serving clients
+        // only when a frame is due is what made a protocol round trip cost a
+        // frame in each direction.
+        if let Some(stream) = listener.accept()? {
+            clients.push(
+                display
+                    .handle()
+                    .insert_client(stream, Arc::new(ClientState::default()))?,
+            );
+        }
+        display.dispatch_clients(&mut state)?;
+        display.flush_clients()?;
 
         // An animation changes what the next frame should contain before
         // anything has marked the current one stale, so damage alone cannot
