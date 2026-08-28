@@ -29,6 +29,7 @@ use smithay::backend::renderer::element::utils::RescaleRenderElement;
 use smithay::backend::renderer::element::{AsRenderElements, Id, Kind};
 use smithay::backend::renderer::{ExportMem, ImportMem, Renderer};
 use smithay::backend::renderer::gles::{GlesRenderer, GlesTexture};
+use smithay::backend::renderer::ContextId;
 use smithay::backend::renderer::utils::on_commit_buffer_handler;
 use smithay::backend::renderer::Color32F;
 use smithay::backend::winit::{self, WinitEvent};
@@ -41,8 +42,8 @@ use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel;
 use smithay::reexports::wayland_server::backend::{ClientData, ClientId, DisconnectReason};
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::reexports::wayland_server::protocol::{wl_buffer, wl_output, wl_seat};
+use smithay::reexports::calloop;
 use smithay::reexports::wayland_server::{Client, Display, ListeningSocket};
-use smithay::reexports::winit::platform::pump_events::PumpStatus;
 use smithay::utils::{Logical, Point, Rectangle, Scale as UtilScale, Serial, Size, Transform, SERIAL_COUNTER};
 use smithay::wayland::buffer::BufferHandler;
 use smithay::wayland::compositor::{
@@ -85,6 +86,9 @@ smithay::backend::renderer::element::render_elements! {
     // Every window and layer surface, each wrapped so it can be scaled about
     // its own centre while it appears.
     Surface = RescaleRenderElement<WaylandSurfaceRenderElement<GlesRenderer>>,
+    // A window that has already been destroyed, drawn from the last texture it
+    // committed while it shrinks away.
+    Ghost = RescaleRenderElement<TextureRenderElement<GlesTexture>>,
     Wallpaper = TextureRenderElement<GlesTexture>,
 }
 
@@ -247,6 +251,17 @@ struct Starx {
     /// from wherever the request arrived, so the frame in progress finishes and
     /// clients are flushed before the socket goes away.
     quit: bool,
+    /// Windows that have gone, still being drawn on the way out.
+    ///
+    /// A destroyed surface has no buffer to render, so a closing animation has
+    /// to hold onto something. GlesTexture is refcounted, so keeping a clone of
+    /// the last one the surface committed keeps the pixels alive after the
+    /// client and its surface are both gone.
+    closing: Vec<anim::Ghost>,
+    /// Which renderer the textures above belong to. Needed to fetch a texture
+    /// out of a surface, and only obtainable from the renderer itself, which
+    /// the destroy handler does not have.
+    context_id: Option<ContextId<GlesTexture>>,
     /// True when Starx is a window inside another compositor. Nested, quitting
     /// means closing that window; on real hardware it means powering the
     /// machine off, and confusing the two would shut down the host.
@@ -254,6 +269,44 @@ struct Starx {
 }
 
 impl Starx {
+    /// Keep a window's last frame so it can be drawn on its way out.
+    ///
+    /// Silently does nothing if the texture cannot be had — a window that was
+    /// never rendered has none, and a close that simply does not animate is
+    /// better than one that panics.
+    fn remember_for_closing(&mut self, window: &Window) {
+        // Everything here comes from the copy taken while rendering, nothing
+        // from the window itself. A toplevel is destroyed because the client
+        // went away, and its surface goes with it — element_location still
+        // answers, but geometry() is all zeroes by this point, which is how the
+        // first version of this silently skipped every close it was written for.
+        let Some((texture, loc, size, offset)) = window
+            .user_data()
+            .get::<anim::WinAnim>()
+            .and_then(|a| a.last_frame())
+        else {
+            return;
+        };
+
+        if size.w <= 0 || size.h <= 0 {
+            return;
+        }
+
+        self.closing.push(anim::Ghost {
+            texture,
+            id: Id::new(),
+            loc,
+            size,
+            offset,
+            born: std::time::Instant::now(),
+        });
+    }
+
+    /// Drop the ghosts whose animation has finished.
+    fn prune_closing(&mut self) {
+        self.closing.retain(|g| g.alive());
+    }
+
     /// The window backing a toplevel, for the requests that arrive as protocol
     /// objects rather than as input.
     fn window_for(&self, surface: &ToplevelSurface) -> Option<Window> {
@@ -366,6 +419,17 @@ impl Starx {
             }
             if msg == "quit" {
                 self.pending.push(Action::Quit);
+                continue;
+            }
+            // The same thing Super+Return does. Useful on its own, and the only
+            // way to get a window onto the screen from a script.
+            if msg == "spawn" {
+                self.pending.push(Action::Spawn);
+                continue;
+            }
+            // What Super+Q does: ask the focused window to close.
+            if msg == "close" {
+                self.pending.push(Action::CloseFocused);
                 continue;
             }
             let Some((verb, id)) = msg.split_once(' ') else { continue };
@@ -613,6 +677,10 @@ impl XdgShellHandler for Starx {
             if let Some(pubd) = window.user_data().get::<Published>() {
                 pubd.handle.send_closed();
             }
+            // Take a copy of the last frame before the window leaves the space:
+            // afterwards there is no geometry to place it at and no texture to
+            // draw. This is the whole reason a close can be animated at all.
+            self.remember_for_closing(&window);
             self.space.unmap_elem(&window);
             println!("[starx] window closed");
         }
@@ -956,6 +1024,19 @@ fn build_elements(
         // than out of its top-left corner.
         let origin = Point::from((at.x + geo.w / 2, at.y + geo.h / 2)).to_physical(1);
 
+        // Keep hold of what this window is drawn from, for when it closes.
+        if let Some(surface) = window.wl_surface() {
+            let ctx = renderer.context_id();
+            if let Some(t) = smithay::backend::renderer::utils::with_renderer_surface_state(
+                &surface,
+                |st| st.texture::<GlesTexture>(ctx).cloned(),
+            )
+            .flatten()
+            {
+                anim.remember(t, at, geo, geometry.loc);
+            }
+        }
+
         let els = window.render_elements::<WaylandSurfaceRenderElement<GlesRenderer>>(
             renderer,
             surface_at.to_physical(1),
@@ -1001,6 +1082,34 @@ fn build_elements(
             };
             shadows.push((tex, id, at.x, at.y, geo.w, geo.h, weight * f.alpha));
         }
+    }
+
+    // --- windows on their way out ------------------------------------------
+    // Above the shadows and below the living windows: a closing window should
+    // pass behind anything still open, not in front of it.
+    for ghost in &state.closing {
+        let f = ghost.frame(now);
+        let origin = Point::from((
+            ghost.loc.x + ghost.size.w / 2,
+            ghost.loc.y + ghost.size.h / 2,
+        ))
+        .to_physical(1);
+        let e = TextureRenderElement::from_static_texture(
+            ghost.id.clone(),
+            renderer.context_id(),
+            ((ghost.loc.x - ghost.offset.x) as f64, (ghost.loc.y - ghost.offset.y) as f64),
+            ghost.texture.clone(),
+            1,
+            Transform::Normal,
+            Some(f.alpha),
+            None,
+            None,
+            None,
+            Kind::Unspecified,
+        );
+        elements.push(StarxElement::Ghost(RescaleRenderElement::from_element(
+            e, origin, f.scale,
+        )));
     }
 
     // --- shadows: under every window ---------------------------------------
@@ -1072,6 +1181,9 @@ fn build_elements(
 /// current one is stale.
 fn scene_animating(state: &Starx) -> bool {
     let now = std::time::Instant::now();
+    if !state.closing.is_empty() {
+        return true;
+    }
     let focus_surface = state.seat.get_keyboard().and_then(|k| k.current_focus());
     state.space.elements().any(|window| {
         let Some(loc) = state.space.element_location(window) else { return false };
@@ -1160,6 +1272,8 @@ fn new_session() -> Result<Session, Box<dyn std::error::Error>> {
         pending: Vec::new(),
         spawned: 0,
         quit: false,
+        closing: Vec::new(),
+        context_id: None,
         nested: true,
     };
 
@@ -1549,7 +1663,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let Session { mut display, mut state, listener, output } = new_session()?;
     let dh = display.handle();
 
-    let (mut backend, mut winit_evt) = winit::init::<GlesRenderer>()?;
+    let (mut backend, winit_evt) = winit::init::<GlesRenderer>()?;
+    // Needed to pull a texture out of a surface that is about to be destroyed,
+    // and only the renderer can supply it.
+    state.context_id = Some(backend.renderer().context_id());
 
     let keyboard = state.seat.add_keyboard(Default::default(), 200, 25)?;
     let pointer = state.seat.add_pointer();
@@ -1606,6 +1723,42 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // a bar, a menu and a settings panel now, so an empty desktop is just an
     // empty desktop. Super+Return, or the first tile in the bar.
 
+    // Waiting, rather than sleeping.
+    //
+    // The loop used to end with thread::sleep(remaining budget). An input event
+    // arriving one microsecond into that sleep waited the whole of it before
+    // anything happened — up to 16ms while active, and up to 50ms once the idle
+    // pacing engaged. That is most of a frame added to every click and
+    // keystroke after a pause, which is what "laggy" is made of.
+    //
+    // smithay's winit backend is a calloop EventSource, so the same wait can be
+    // done on the sources themselves: until the budget expires, or until
+    // something happens, whichever comes first.
+    let mut event_loop: calloop::EventLoop<Vec<WinitEvent>> = calloop::EventLoop::try_new()?;
+    event_loop
+        .handle()
+        .insert_source(winit_evt, |event, _, queued: &mut Vec<WinitEvent>| {
+            queued.push(event);
+        })
+        .map_err(|e| format!("winit source: {e}"))?;
+
+    // The Wayland socket too, so a client's request wakes the loop instead of
+    // waiting for the next frame. A round trip used to cost a frame each way,
+    // which is why a window took a visible moment to appear.
+    let display_fd = display.backend().poll_fd().try_clone_to_owned()?;
+    event_loop
+        .handle()
+        .insert_source(
+            calloop::generic::Generic::new(
+                display_fd,
+                calloop::Interest::READ,
+                calloop::Mode::Level,
+            ),
+            |_, _, _| Ok::<_, std::io::Error>(calloop::PostAction::Continue),
+        )
+        .map_err(|e| format!("wayland source: {e}"))?;
+
+    let mut queued: Vec<WinitEvent> = Vec::new();
     let mut clients = Vec::new();
     let start = std::time::Instant::now();
     let mut shot_frame: u32 = 0;
@@ -1623,37 +1776,41 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     const IDLE_FRAME: std::time::Duration = std::time::Duration::from_millis(50);
     const IDLE_AFTER: u32 = 30;
     let mut idle_frames: u32 = 0;
-    let mut frame_start;
 
     loop {
-        frame_start = std::time::Instant::now();
-        let mut saw_input = false;
+        // Sleep here, on the sources, until the budget expires or something
+        // arrives. Damage tracking already decides whether a frame is worth
+        // drawing; this decides how long to wait before asking.
+        let budget = if idle_frames > IDLE_AFTER { IDLE_FRAME } else { FRAME };
+        if let Err(e) = event_loop.dispatch(Some(budget), &mut queued) {
+            eprintln!("[starx] event loop: {e}");
+        }
+
+        let saw_input = !queued.is_empty();
         let now = || start.elapsed().as_millis() as u32;
 
-        let status = winit_evt.dispatch_new_events(|event| {
-            // Any event is activity: it snaps the pacing below back to full rate.
-            saw_input = true;
+        for event in queued.drain(..) {
             match event {
-            WinitEvent::Resized { size, .. } => {
-                let mode = Mode { size, refresh: 60_000 };
-                output.change_current_state(Some(mode), None, None, None);
-                output.set_preferred(mode);
-            }
+                WinitEvent::Resized { size, .. } => {
+                    let mode = Mode { size, refresh: 60_000 };
+                    output.change_current_state(Some(mode), None, None, None);
+                    output.set_preferred(mode);
+                }
 
-            // The X on the window Starx runs in. Without this the only way
-            // out of a nested session was to kill the process.
-            WinitEvent::CloseRequested => state.quit = true,
+                // The X on the window Starx runs in. Without this the only way
+                // out of a nested session was to kill the process.
+                WinitEvent::CloseRequested => state.quit = true,
 
-            WinitEvent::Input(event) => {
-                handle_input(&mut state, &keyboard, &pointer, backend.window_size().to_logical(1), event)
-            }
+                WinitEvent::Input(event) => handle_input(
+                    &mut state,
+                    &keyboard,
+                    &pointer,
+                    backend.window_size().to_logical(1),
+                    event,
+                ),
 
                 _ => {}
             }
-        });
-
-        if let PumpStatus::Exit(_) = status {
-            return Ok(());
         }
         if state.quit {
             println!("[starx] shutting down");
@@ -1664,6 +1821,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         // Shortcuts, run outside the keyboard closure to avoid double borrows.
         apply_actions(&mut state);
 
+        state.prune_closing();
         state.drain_control();
         state.report_focus();
         state.supervise_bar();
@@ -1771,11 +1929,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             idle_frames.saturating_add(1)
         };
 
-        // Hold the frame budget. Sleeping the remainder is what keeps an idle
-        // desktop near zero rather than burning a core on unchanged frames.
-        let budget = if idle_frames > IDLE_AFTER { IDLE_FRAME } else { FRAME };
-        if let Some(rest) = budget.checked_sub(frame_start.elapsed()) {
-            std::thread::sleep(rest);
-        }
+        // No sleep here any more: the wait happens at the top of the loop, on
+        // the event sources, so input cuts it short instead of queueing behind
+        // it.
     }
 }

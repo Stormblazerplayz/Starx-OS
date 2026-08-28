@@ -21,6 +21,7 @@ use smithay::backend::drm::{DrmDevice, DrmDeviceFd, DrmEvent};
 use smithay::backend::egl::{EGLContext, EGLDisplay};
 use smithay::backend::libinput::{LibinputInputBackend, LibinputSessionInterface};
 use smithay::backend::renderer::gles::GlesRenderer;
+use smithay::backend::renderer::Renderer as _;
 use smithay::backend::session::libseat::LibSeatSession;
 use smithay::backend::session::{Event as SessionEvent, Session as _};
 use smithay::backend::udev;
@@ -182,6 +183,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     // This backend owns the display, so ending the session means the machine
     // powers off rather than a window closing.
     state.nested = false;
+    state.context_id = Some(renderer.context_id());
 
     // --- the display pipeline ----------------------------------------------
     let allocator = GbmAllocator::new(
@@ -308,6 +310,7 @@ impl Data {
             }
         }
 
+        self.starx.prune_closing();
         apply_actions(&mut self.starx);
         self.starx.drain_control();
         self.starx.report_focus();

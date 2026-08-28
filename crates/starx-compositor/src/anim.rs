@@ -13,7 +13,8 @@
 use std::cell::Cell;
 use std::time::{Duration, Instant};
 
-use smithay::utils::{Logical, Point};
+use smithay::backend::renderer::gles::GlesTexture;
+use smithay::utils::{Logical, Point, Size};
 
 /// How long a window takes to appear.
 pub const OPEN: Duration = Duration::from_millis(180);
@@ -112,6 +113,20 @@ pub struct WinAnim {
     /// When focus last changed, and what it changed to.
     focus_at: Cell<Option<Instant>>,
     focused: Cell<bool>,
+    /// The most recent texture the window rendered from.
+    ///
+    /// Kept per frame rather than fetched when the window closes, because by
+    /// the time a toplevel is destroyed the surface has usually gone with it
+    /// and there is nothing left to read. A GlesTexture is refcounted, so this
+    /// is a pointer copy per window per frame, and it is the only reason a
+    /// closing window has anything to draw.
+    last_texture: std::cell::RefCell<Option<GlesTexture>>,
+    /// Where and how big it was, recorded with the texture.
+    ///
+    /// Queried at destruction it is all zeroes: geometry comes from the
+    /// surface's committed state, and by then the surface is gone. That zero
+    /// size silently failed the sanity check and skipped the whole animation.
+    last_geometry: Cell<Option<(Point<i32, Logical>, Size<i32, Logical>, Point<i32, Logical>)>>,
 }
 
 impl Default for WinAnim {
@@ -122,6 +137,8 @@ impl Default for WinAnim {
             last_loc: Cell::new(None),
             focus_at: Cell::new(None),
             focused: Cell::new(false),
+            last_texture: std::cell::RefCell::new(None),
+            last_geometry: Cell::new(None),
         }
     }
 }
@@ -208,6 +225,28 @@ impl WinAnim {
         Frame { alpha, scale, offset, focus }
     }
 
+    /// Note what this window is currently drawn from, and where.
+    pub fn remember(
+        &self,
+        texture: GlesTexture,
+        loc: Point<i32, Logical>,
+        size: Size<i32, Logical>,
+        offset: Point<i32, Logical>,
+    ) {
+        *self.last_texture.borrow_mut() = Some(texture);
+        self.last_geometry.set(Some((loc, size, offset)));
+    }
+
+    /// The last frame seen, if the window ever rendered one.
+    #[allow(clippy::type_complexity)]
+    pub fn last_frame(
+        &self,
+    ) -> Option<(GlesTexture, Point<i32, Logical>, Size<i32, Logical>, Point<i32, Logical>)> {
+        let texture = self.last_texture.borrow().clone()?;
+        let (loc, size, offset) = self.last_geometry.get()?;
+        Some((texture, loc, size, offset))
+    }
+
     /// The same answer as `frame`, without recording anything.
     ///
     /// Used to ask "is anything still moving?" — a question that must not
@@ -239,6 +278,44 @@ impl WinAnim {
             scale: OPEN_SCALE + (1.0 - OPEN_SCALE) * t as f64,
             offset,
             focus,
+        }
+    }
+}
+
+/// How long a window takes to disappear.
+///
+/// Shorter than opening: a window on its way out is no longer information, and
+/// waiting for it reads as the system being slow rather than as polish.
+pub const CLOSE: Duration = Duration::from_millis(140);
+
+/// How far a closing window shrinks before it is gone.
+const CLOSE_SCALE: f64 = 0.90;
+
+/// A window that has been destroyed but is still on screen.
+pub struct Ghost {
+    pub texture: GlesTexture,
+    pub id: smithay::backend::renderer::element::Id,
+    pub loc: Point<i32, Logical>,
+    pub size: Size<i32, Logical>,
+    /// The window's geometry offset — the invisible margin a client keeps
+    /// outside its visible rectangle, which has to come back off to draw the
+    /// texture where the window actually was.
+    pub offset: Point<i32, Logical>,
+    pub born: Instant,
+}
+
+impl Ghost {
+    pub fn alive(&self) -> bool {
+        travel(self.born, Instant::now(), CLOSE) < 1.0
+    }
+
+    pub fn frame(&self, now: Instant) -> Frame {
+        let t = ease_out(travel(self.born, now, CLOSE));
+        Frame {
+            alpha: 1.0 - t,
+            scale: 1.0 - (1.0 - CLOSE_SCALE) * t as f64,
+            offset: (0, 0).into(),
+            focus: 0.0,
         }
     }
 }
