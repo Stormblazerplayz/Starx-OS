@@ -1702,6 +1702,7 @@ version = "0.1.0"
 dependencies = [
  "fontdue",
  "libc",
+ "png",
  "smithay-client-toolkit 0.21.1",
  "tiny-skia",
  "wayland-client",

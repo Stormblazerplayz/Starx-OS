@@ -45,6 +45,10 @@ pub struct Launcher {
     /// Environment the program needs. Firefox, for one, only picks Wayland
     /// over XWayland when told to.
     pub env: &'static [(&'static str, &'static str)],
+    /// Icon names or paths, best first. A themed name for anything installed
+    /// from a package; a path for the tarball installs, which ship their
+    /// artwork inside their own directory and register nothing.
+    pub icons: &'static [&'static str],
     pub(crate) icon: Icon,
     pub(crate) from: u32,
     pub(crate) to: u32,
@@ -76,6 +80,7 @@ pub const LAUNCHERS: &[Launcher] = &[
     Launcher {
         label: "Terminal",
         execs: &["foot", "alacritty", "kitty", "xterm"],
+        icons: &["foot", "utilities-terminal", "terminal"],
         // -T so the window is called Terminal rather than whichever of these
         // happened to be installed. All four accept it.
         args: &["-T", "Terminal"], env: &[],
@@ -85,12 +90,19 @@ pub const LAUNCHERS: &[Launcher] = &[
         label: "Browser",
         // The tarball under ~/.local/opt needs no root, so it is tried first.
         execs: &["~/.local/opt/firefox/firefox", "firefox", "epiphany-browser", "chromium"],
+        icons: &[
+            "~/.local/opt/firefox/browser/chrome/icons/default/default128.png",
+            "firefox",
+            "org.gnome.Epiphany",
+            "web-browser",
+        ],
         args: &[], env: WAYLAND_FF,
         icon: Icon::Browser, from: 0x60a5fa, to: 0x2563eb,
     },
     Launcher {
         label: "Files",
         execs: &["~/.local/prefix/usr/bin/pcmanfm", "nautilus", "thunar", "pcmanfm", "nemo"],
+        icons: &["pcmanfm", "system-file-manager", "folder"],
         args: &[], env: PREFIX_ENV,
         icon: Icon::Files, from: 0x8b5cf6, to: 0x6366f1,
     },
@@ -100,12 +112,20 @@ pub const LAUNCHERS: &[Launcher] = &[
         // Electron binary, not bin/code: that wrapper detects WSL and asks an
         // interactive question, which would hang a launcher with no terminal.
         execs: &["~/.local/opt/vscode/code", "gnome-text-editor", "gedit", "mousepad", "kate"],
+        icons: &[
+            "~/.local/opt/vscode/resources/app/resources/linux/code.png",
+            "code",
+            "visual-studio-code",
+            "text-editor",
+            "accessories-text-editor",
+        ],
         args: &[], env: VSCODE_ENV,
         icon: Icon::Editor, from: 0xc4b5fd, to: 0xa78bfa,
     },
     Launcher {
         label: "Calculator",
         execs: &["~/.local/prefix/usr/bin/galculator", "gnome-calculator", "galculator", "kcalc"],
+        icons: &["galculator", "accessories-calculator", "gnome-calculator"],
         args: &[], env: PREFIX_ENV,
         icon: Icon::Calculator, from: 0xf0abfc, to: 0xd946ef,
     },
@@ -407,6 +427,7 @@ pub fn draw(
     hover: Hover,
     available: &[bool],
     accent: Color,
+    icons: &mut crate::icons::Icons,
 ) {
     pm.fill(Color::TRANSPARENT);
 
@@ -480,19 +501,27 @@ pub fn draw(
         let lift = if live { hover.mix(Target::Launch(i)) * LIFT } else { 0.0 };
         let lifted =
             Rect::from_xywh(r.left(), r.top() - lift, r.width(), r.height()).unwrap_or(*r);
-        if let Some(p) = round_rect(lifted, TILE_RADIUS) {
-            if live {
-                fill(pm, &p, &gradient(lifted, l.from, l.to));
-            } else {
-                fill(pm, &p, &solid(Color::from_rgba8(255, 255, 255, 20)));
+        // The application's own icon if it has one. Drawing it over the
+        // gradient tile would put a round logo on a coloured square, so the
+        // tile is only drawn when there is no real icon to show.
+        let real = live && icons.draw(pm, lifted, l.icons);
+        if !real {
+            if let Some(p) = round_rect(lifted, TILE_RADIUS) {
+                if live {
+                    fill(pm, &p, &gradient(lifted, l.from, l.to));
+                } else {
+                    fill(pm, &p, &solid(Color::from_rgba8(255, 255, 255, 20)));
+                }
             }
         }
-        let ink = if live {
-            Color::from_rgba8(12, 13, 20, 235)
-        } else {
-            Color::from_rgba8(150, 158, 182, 190)
-        };
-        icon(pm, lifted, l.icon, ink);
+        if !real {
+            let ink = if live {
+                Color::from_rgba8(12, 13, 20, 235)
+            } else {
+                Color::from_rgba8(150, 158, 182, 190)
+            };
+            icon(pm, lifted, l.icon, ink);
+        }
     }
 
     // Open windows: a chip each, accented and brighter when focused, with a

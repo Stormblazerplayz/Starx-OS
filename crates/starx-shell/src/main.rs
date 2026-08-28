@@ -41,6 +41,7 @@ use wayland_client::{
 };
 
 mod apps;
+mod icons;
 mod menu;
 mod render;
 mod settings;
@@ -214,6 +215,9 @@ struct Shell {
     screen: Option<(i32, i32)>,
 
     text: Text,
+    /// Decoded application icons, kept for the life of the session: resolving
+    /// one walks the icon theme, which is not something to do per frame.
+    icon_cache: icons::Icons,
     stats: Stats,
     /// Resolved program path per launcher, None when nothing matched.
     resolved: Vec<Option<String>>,
@@ -352,6 +356,7 @@ fn main() {
         screen: None,
 
         text,
+        icon_cache: icons::Icons::default(),
         stats: Stats::new(),
         resolved: LAUNCHERS.iter().map(|l| sys::resolve(l.execs)).collect(),
         width: 600,
@@ -445,6 +450,7 @@ fn snapshot_menu(path: &str) {
         &date,
         theme.accent_color(),
         None,
+        &mut icons::Icons::default(),
     );
 
     match pm.save_png(path) {
@@ -496,6 +502,7 @@ fn snapshot(path: &str) {
         &mut pm, &mut text, &layout, &stats, &clock, &date, &wins,
         render::Hover::default(), &available,
         settings::Theme::load().accent_color(),
+        &mut icons::Icons::default(),
     );
 
     // Optional integer magnification, nearest-neighbour: shows exactly the
@@ -821,9 +828,9 @@ impl Shell {
             }
             menu::Hit::Pin(i) => {
                 let pins = menu::pinned(&self.apps, self.geom.pins());
-                if let Some((_, _, _, _, argv)) = pins.get(i) {
+                if let Some(pin) = pins.get(i) {
                     if let Some(exec) = sys::resolve(
-                        &argv.iter().map(String::as_str).collect::<Vec<_>>(),
+                        &pin.argv.iter().map(String::as_str).collect::<Vec<_>>(),
                     ) {
                         self.run(&exec, &[]);
                     }
@@ -967,6 +974,7 @@ impl Shell {
             &date,
             self.theme.accent_color(),
             hover,
+            &mut self.icon_cache,
         );
 
         let t = match self.menu_closing {
@@ -1117,6 +1125,7 @@ impl Shell {
             hover,
             &available,
             self.theme.accent_color(),
+            &mut self.icon_cache,
         );
 
         // tiny-skia is premultiplied RGBA; wl_shm Argb8888 is premultiplied

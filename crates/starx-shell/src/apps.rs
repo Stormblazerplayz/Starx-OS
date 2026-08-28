@@ -16,6 +16,10 @@ pub struct App {
     pub terminal: bool,
     /// Lowercased name, kept for searching without reallocating per keystroke.
     pub key: String,
+    /// The Icon= key verbatim: a theme name, or a path. Resolving it is the
+    /// icon cache's job, and it is deliberately not done here — scanning
+    /// happens on every menu open, and resolving walks the icon theme.
+    pub icon: String,
 }
 
 fn dirs() -> Vec<std::path::PathBuf> {
@@ -48,6 +52,7 @@ fn parse(path: &std::path::Path) -> Option<App> {
     let mut in_entry = false;
     let (mut name, mut exec, mut terminal, mut hidden, mut is_app) =
         (None::<String>, None::<String>, false, false, false);
+    let mut icon = String::new();
 
     for line in text.lines() {
         let line = line.trim();
@@ -64,6 +69,7 @@ fn parse(path: &std::path::Path) -> Option<App> {
             // Exact keys only: `Name[de]` and friends are translations.
             "Name" if name.is_none() => name = Some(v.to_string()),
             "Exec" if exec.is_none() => exec = Some(v.to_string()),
+            "Icon" if icon.is_empty() => icon = v.to_string(),
             "Terminal" => terminal = v.eq_ignore_ascii_case("true"),
             "NoDisplay" | "Hidden" => hidden |= v.eq_ignore_ascii_case("true"),
             "Type" => is_app = v == "Application",
@@ -85,6 +91,7 @@ fn parse(path: &std::path::Path) -> Option<App> {
         name,
         argv,
         terminal,
+        icon,
     })
 }
 
@@ -100,6 +107,7 @@ pub fn scan() -> Vec<App> {
         argv: vec![crate::settings::MENU_ENTRY.to_string()],
         terminal: false,
         key: "settings".to_string(),
+        icon: String::new(),
     }];
 
     let mut seen = HashSet::new();

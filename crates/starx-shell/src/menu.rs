@@ -181,18 +181,30 @@ impl Geom {
     }
 }
 
+/// One tile in the pinned grid.
+pub struct Pin {
+    pub label: String,
+    /// The drawn glyph, for the five the bar defines. None for anything
+    /// discovered, which falls back to a letter.
+    pub glyph: Option<Icon>,
+    pub from: u32,
+    pub to: u32,
+    pub argv: Vec<String>,
+    /// Icon names or paths to try, best first.
+    pub icons: Vec<String>,
+}
+
 /// The pinned grid: the bar's launchers first, then whatever else is installed.
-pub fn pinned(apps: &[App], limit: usize) -> Vec<(String, Option<Icon>, u32, u32, Vec<String>)> {
-    let mut out: Vec<(String, Option<Icon>, u32, u32, Vec<String>)> = LAUNCHERS
+pub fn pinned(apps: &[App], limit: usize) -> Vec<Pin> {
+    let mut out: Vec<Pin> = LAUNCHERS
         .iter()
-        .map(|l| {
-            (
-                l.label.to_string(),
-                Some(l.icon),
-                l.from,
-                l.to,
-                l.execs.iter().map(|e| e.to_string()).collect(),
-            )
+        .map(|l| Pin {
+            label: l.label.to_string(),
+            glyph: Some(l.icon),
+            from: l.from,
+            to: l.to,
+            argv: l.execs.iter().map(|e| e.to_string()).collect(),
+            icons: l.icons.iter().map(|i| i.to_string()).collect(),
         })
         .collect();
 
@@ -200,10 +212,19 @@ pub fn pinned(apps: &[App], limit: usize) -> Vec<(String, Option<Icon>, u32, u32
         if out.len() >= limit {
             break;
         }
-        if out.iter().any(|(n, ..)| n.eq_ignore_ascii_case(&a.name)) {
+        if out.iter().any(|p| p.label.eq_ignore_ascii_case(&a.name)) {
             continue;
         }
-        out.push((a.name.clone(), None, 0x64748b, 0x475569, a.argv.clone()));
+        out.push(Pin {
+            label: a.name.clone(),
+            glyph: None,
+            from: 0x64748b,
+            to: 0x475569,
+            argv: a.argv.clone(),
+            // What the .desktop file said, then the name itself: some packages
+            // name the icon after the binary and omit the key.
+            icons: vec![a.icon.clone(), a.key.clone()],
+        });
     }
     out.truncate(limit);
     out
@@ -305,13 +326,14 @@ pub fn draw(
     results: &[&App],
     scroll: usize,
     sel: usize,
-    pins: &[(String, Option<Icon>, u32, u32, Vec<String>)],
+    pins: &[Pin],
     places: &[(String, String)],
     recents: &[Recent],
     clock: &str,
     date: &str,
     accent: Color,
     hover: Option<Hit>,
+    icons: &mut crate::icons::Icons,
 ) {
     pm.fill(Color::TRANSPARENT);
 
@@ -390,7 +412,9 @@ pub fn draw(
             }
         }
         let tile = Rect::from_xywh(r.left() + 6.0, r.top() + 5.0, 20.0, 20.0).unwrap();
-        letter_tile(pm, text, tile, &app.name, 0x6366f1, 0x8b5cf6);
+        if !icons.draw(pm, tile, &[&app.icon, &app.key]) {
+            letter_tile(pm, text, tile, &app.name, 0x6366f1, 0x8b5cf6);
+        }
         let label = elide(text, &app.name, 12.5, false, r.width() - 40.0);
         text.draw(&mut pm.as_mut(), &label, r.left() + 33.0, r.top() + 19.0, 12.5, false, fg());
     }
@@ -468,7 +492,7 @@ pub fn draw(
         fg(),
     );
 
-    for (i, (label, ic, from, to, _)) in pins.iter().enumerate() {
+    for (i, pin) in pins.iter().enumerate() {
         let r = g.pin(i);
         if hover == Some(Hit::Pin(i)) {
             if let Some(p) = round_rect(r, 9.0) {
@@ -477,16 +501,19 @@ pub fn draw(
         }
         let t = Rect::from_xywh(r.left() + (r.width() - 30.0) / 2.0, r.top() + 7.0, 30.0, 30.0)
             .unwrap();
-        match ic {
-            Some(which) => {
-                if let Some(p) = round_rect(t, 8.0) {
-                    fill(pm, &p, &gradient(t, *from, *to));
+        let names: Vec<&str> = pin.icons.iter().map(String::as_str).collect();
+        if !icons.draw(pm, t, &names) {
+            match pin.glyph {
+                Some(which) => {
+                    if let Some(p) = round_rect(t, 8.0) {
+                        fill(pm, &p, &gradient(t, pin.from, pin.to));
+                    }
+                    icon(pm, t, which, Color::from_rgba8(255, 255, 255, 240));
                 }
-                icon(pm, t, *which, Color::from_rgba8(255, 255, 255, 240));
+                None => letter_tile(pm, text, t, &pin.label, pin.from, pin.to),
             }
-            None => letter_tile(pm, text, t, label, *from, *to),
         }
-        let label = elide(text, label, 10.5, false, r.width() - 4.0);
+        let label = elide(text, &pin.label, 10.5, false, r.width() - 4.0);
         let lw = text.width(&label, 10.5, false);
         text.draw(
             &mut pm.as_mut(),
