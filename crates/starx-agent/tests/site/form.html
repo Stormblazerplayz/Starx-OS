@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>Sign Up Form</title></head>
+<body>
+<h1>Sign up</h1>
+<form action="/result.html" method="get" id="signup">
+  <p><label for="name">Your name</label> <input id="name" name="name" type="text" required></p>
+  <p><input name="email" type="email" placeholder="Email address"></p>
+  <p><label>Password <input name="pw" type="password"></label></p>
+  <p><label for="bio">About you</label><br><textarea id="bio" name="bio">old text</textarea></p>
+  <p><label for="color">Favourite colour</label>
+    <select id="color" name="color">
+      <option value="r">Red</option>
+      <option value="g">Green</option>
+      <option value="b">Blue</option>
+    </select></p>
+  <p><label><input type="checkbox" name="news" value="yes"> Send me news</label></p>
+  <p><label><input type="radio" name="plan" value="free" checked> Free</label>
+     <label><input type="radio" name="plan" value="pro"> Pro</label></p>
+  <p><input type="hidden" name="secret" value="hidden-field-must-not-list"></p>
+  <p><button type="submit">Create account</button> <input type="reset" value="Start over"></p>
+</form>
+<p><button onclick="alert('Hello from an alert')">Show alert</button></p>
+</body>
+</html>

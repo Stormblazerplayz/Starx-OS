@@ -1,0 +1,61 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Orbit Test Home</title>
+<style>
+  .gone { display: none; }
+  .ghost { visibility: hidden; }
+  .faded { opacity: 0; }
+  .sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); }
+  td, th { padding: 2px 6px; }
+</style>
+<script>window.secretValue = "SCRIPT-TEXT-MUST-NOT-SHOW";</script>
+</head>
+<body>
+<nav>
+  <a href="/index.html">Home</a>
+  <a href="/page2.html">Second page</a>
+</nav>
+<main>
+  <h1>Welcome to the test site</h1>
+  <p>This paragraph is plain visible text with a <a href="/page2.html" id="inline-link">link to page two</a> inside it.</p>
+  <h2>Things to do</h2>
+  <ul>
+    <li>First item</li>
+    <li>Second item with <b>bold</b> words</li>
+  </ul>
+  <table>
+    <tr><th>Name</th><th>Score</th></tr>
+    <tr><td>Groky</td><td>42</td></tr>
+  </table>
+  <p class="gone">HIDDEN-DISPLAY-NONE</p>
+  <p class="ghost">HIDDEN-VISIBILITY</p>
+  <p class="faded">HIDDEN-OPACITY</p>
+  <span class="sr-only">HIDDEN-SR-ONLY</span>
+  <details><summary>More details</summary><p>HIDDEN-CLOSED-DETAILS</p></details>
+  <p><a href="/page2.html" target="_blank" id="new-tab-link">Open page two in a new tab</a></p>
+  <p><a href="/form.html">Go to the form</a> or <a href="/long.html">read a long page</a>.</p>
+  <p><button id="count-btn" onclick="this.textContent = 'Clicked ' + (++window.clicks) + ' times'">Click me</button></p>
+  <p><a href="https://example.invalid/far/away?x=1" title="Far away">far link</a> and an icon link
+     <a href="/page2.html" aria-label="Icon to page two"><img src="data:image/gif;base64,R0lGODlhAQABAAAAACw=" alt=""></a></p>
+  <shadow-card></shadow-card>
+  <iframe src="/page2.html" width="200" height="50"></iframe>
+  <p>Unicode check: café, naïve, 日本語, emoji 🚀.</p>
+  <pre>def hello():
+    return "pre kept"</pre>
+</main>
+<footer><p>Footer text here</p></footer>
+<script>
+  window.clicks = 0;
+  customElements.define("shadow-card", class extends HTMLElement {
+    constructor() {
+      super();
+      const root = this.attachShadow({ mode: "open" });
+      root.innerHTML = "<p>Shadow text inside a component</p><button id='shadow-btn'>Shadow button</button>";
+      root.querySelector("button").addEventListener("click", () => { document.title = "Shadow clicked"; });
+    }
+  });
+</script>
+</body>
+</html>

@@ -1,0 +1,26 @@
+[package]
+name = "starx-agent"
+version = "0.1.0"
+edition = "2021"
+description = "Starx Lite guest agent: the Orbit link, exec/files, desktop control, Firefox via Marionette, and the web proxy"
+license = "MIT"
+publish = false
+
+# Stand-alone on purpose: this crate is built on its own (static, musl) and must
+# not pull the desktop's dependency tree in. An empty [workspace] table keeps the
+# root workspace from claiming it.
+[workspace]
+
+[dependencies]
+# None. JSON, base64, the Marionette client and the proxy are written here, so
+# the agent builds offline and stays small.
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+debug = false
+strip = true
+# Unwind, not abort: a bug in one request must fail that request, not take the
+# whole agent (and with it the machine's only control line) down.
+panic = "unwind"

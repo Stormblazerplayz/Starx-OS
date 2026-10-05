@@ -1,0 +1,14 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>Form Result</title></head>
+<body>
+<h1>Form result</h1>
+<pre id="out"></pre>
+<script>
+  const p = new URLSearchParams(location.search);
+  const lines = [];
+  for (const [k, v] of p) lines.push(k + "=" + v);
+  document.getElementById("out").textContent = lines.join("\n");
+</script>
+</body>
+</html>
