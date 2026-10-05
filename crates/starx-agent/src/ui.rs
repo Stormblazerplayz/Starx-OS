@@ -21,8 +21,8 @@ use crate::json::Json;
 use crate::users::{self, Identity};
 use crate::Ctx;
 
-/// Starx has this many workspaces (`WORKSPACES` in the compositor).
-pub const DESKTOPS: u32 = 4;
+/// Workspaces on a compositor too old to have the `desktops` verb.
+pub const DEFAULT_DESKTOPS: usize = 4;
 
 static CTL_LOCK: Mutex<()> = Mutex::new(());
 static SEQ: AtomicU32 = AtomicU32::new(0);
@@ -174,7 +174,7 @@ pub fn parse_list(text: &str) -> Vec<Win> {
     out
 }
 
-/// `workspace <n> <mask>` -> n.
+/// `workspace <n> <mask> [<name>]` -> n.
 pub fn parse_workspace(text: &str) -> Option<u32> {
     let mut it = text.split_whitespace();
     if it.next()? != "workspace" {
@@ -183,23 +183,65 @@ pub fn parse_workspace(text: &str) -> Option<u32> {
     it.next()?.parse().ok()
 }
 
+/// `desktops Groky Lumen Nova` -> the names, in order (numbers when the
+/// session named none).
+pub fn parse_desktops(text: &str) -> Option<Vec<String>> {
+    let rest = text.trim().strip_prefix("desktops")?;
+    let names: Vec<String> = rest.split_whitespace().map(|s| s.to_string()).collect();
+    (!names.is_empty()).then_some(names)
+}
+
+/// The desktops (Starx workspaces) by name. Starx Lite names one per bot;
+/// an older compositor without the `desktops` verb has four, numbered.
+pub fn desktops() -> Result<Vec<String>, String> {
+    match ctl("desktops", true) {
+        Ok(r) => Ok(parse_desktops(&r).unwrap_or_else(|| (1..=DEFAULT_DESKTOPS).map(|i| i.to_string()).collect())),
+        Err(e) if e.contains("unknown verb") => Ok((1..=DEFAULT_DESKTOPS).map(|i| i.to_string()).collect()),
+        Err(e) => Err(e),
+    }
+}
+
+/// A desktop argument (1-based number or a desktop's name) -> its number.
+pub fn desktop_arg(v: &Json, names: &[String]) -> Result<usize, String> {
+    let list = || format!("1..{} or one of: {}", names.len(), names.join(", "));
+    match v {
+        Json::Num(n) if n.fract() == 0.0 && *n >= 1.0 && (*n as usize) <= names.len() => Ok(*n as usize),
+        Json::Str(s) => {
+            let s = s.trim();
+            if let Ok(n) = s.parse::<usize>() {
+                if (1..=names.len()).contains(&n) {
+                    return Ok(n);
+                }
+            }
+            names
+                .iter()
+                .position(|d| d.eq_ignore_ascii_case(s))
+                .map(|i| i + 1)
+                .ok_or_else(|| format!("there is no desktop \"{s}\"; use {}", list()))
+        }
+        _ => Err(format!("there is no desktop {}; use {}", v.to_string(), list())),
+    }
+}
+
 pub fn windows() -> Result<(Vec<Win>, u32), String> {
     let list = ctl("list", true)?;
     let cur = parse_workspace(&ctl("workspace", true)?).unwrap_or(0);
     Ok((parse_list(&list), cur))
 }
 
-fn win_json(w: &Win, current: u32) -> Json {
+fn win_json(w: &Win, current: u32, names: &[String]) -> Json {
     let desktop = w
         .state
         .strip_prefix("workspace-")
         .and_then(|n| n.parse::<u32>().ok())
         .unwrap_or(current);
+    let name = names.get((desktop as usize).wrapping_sub(1)).cloned();
     Json::obj()
         .with("id", w.id.clone())
         .with("app_id", w.app_id.clone())
         .with("title", w.title.clone())
         .with("desktop", desktop)
+        .with("desktop_name", name)
         .with("focused", w.state == "focused")
         .with("minimized", w.state == "minimized")
         .with("x", w.x)
@@ -211,17 +253,24 @@ fn win_json(w: &Win, current: u32) -> Json {
 pub fn handle(ctx: &Ctx, op: &str, a: &Json) -> Result<Json, String> {
     match op {
         "ui.desktop" => {
-            let n = a.num_arg("n").ok_or("ui.desktop needs \"n\" (1-based)")? as i64;
-            if !(1..=DESKTOPS as i64).contains(&n) {
-                return Err(format!("desktop {n} does not exist; Starx has 1..{DESKTOPS}"));
-            }
+            let names = desktops()?;
+            let v = a.get("n").or_else(|| a.get("name")).ok_or("ui.desktop needs \"n\" (1-based number or a desktop's name)")?;
+            let n = desktop_arg(v, &names)?;
             ctl(&format!("workspace {n}"), false)?;
-            Ok(Json::obj().with("n", n))
+            Ok(Json::obj().with("n", n).with("name", names[n - 1].clone()))
+        }
+        "ui.desktops" => {
+            let names = desktops()?;
+            let cur = parse_workspace(&ctl("workspace", true)?).unwrap_or(0);
+            Ok(Json::obj()
+                .with("desktops", Json::Arr(names.iter().enumerate().map(|(i, d)| Json::obj().with("n", i + 1).with("name", d.clone())).collect()))
+                .with("current", cur))
         }
         "ui.windows" => {
             let (wins, cur) = windows()?;
+            let names = desktops().unwrap_or_default();
             Ok(Json::obj()
-                .with("windows", Json::Arr(wins.iter().map(|w| win_json(w, cur)).collect()))
+                .with("windows", Json::Arr(wins.iter().map(|w| win_json(w, cur, &names)).collect()))
                 .with("desktop", cur))
         }
         "ui.focus" | "ui.close" => {
@@ -359,11 +408,9 @@ pub fn spawn_on_desktop(
 fn launch(ctx: &Ctx, a: &Json) -> Result<Json, String> {
     let app = a.str_arg("app").ok_or("ui.launch needs \"app\" (firefox, terminal or files)")?.trim().to_string();
     let s = session().ok_or_else(no_desktop)?;
-    if let Some(n) = a.num_arg("desktop") {
-        let n = n as i64;
-        if !(1..=DESKTOPS as i64).contains(&n) {
-            return Err(format!("desktop {n} does not exist; Starx has 1..{DESKTOPS}"));
-        }
+    if let Some(v) = a.get("desktop").filter(|v| !v.is_null()) {
+        let names = desktops()?;
+        let n = desktop_arg(v, &names)?;
         ctl(&format!("workspace {n}"), false)?;
     }
     let before: Vec<String> = windows().map(|(w, _)| w.into_iter().map(|w| w.id).collect()).unwrap_or_default();
@@ -434,7 +481,7 @@ fn launch(ctx: &Ctx, a: &Json) -> Result<Json, String> {
                 if already {
                     let _ = ctl(&format!("focus {}", w.id), false);
                 }
-                window = win_json(w, cur);
+                window = win_json(w, cur, &desktops().unwrap_or_default());
                 break;
             }
         }
@@ -533,17 +580,34 @@ mod tests {
         assert_eq!(w[2].app_id, "");
         assert_eq!(w[2].title, "");
         assert!(parse_list("ok none").is_empty());
-        let j = win_json(&w[1], 1);
+        let names: Vec<String> = ["Ace", "Nova", "Pebble", "Lumen"].iter().map(|s| s.to_string()).collect();
+        let j = win_json(&w[1], 1, &names);
         assert_eq!(j.get("desktop"), Some(&Json::Num(3.0)));
-        let j = win_json(&w[0], 2);
+        assert_eq!(j.str_arg("desktop_name"), Some("Pebble"));
+        let j = win_json(&w[0], 2, &[]);
         assert_eq!(j.get("desktop"), Some(&Json::Num(2.0)));
+        assert_eq!(j.get("desktop_name"), Some(&Json::Null));
         assert_eq!(j.get("focused"), Some(&Json::Bool(true)));
     }
 
     #[test]
     fn parses_workspace_answers() {
         assert_eq!(parse_workspace("workspace 2 1011"), Some(2));
+        assert_eq!(parse_workspace("workspace 2 1011 Nova"), Some(2));
         assert_eq!(parse_workspace("ok workspace 3"), None);
         assert_eq!(parse_workspace("nonsense"), None);
+        assert_eq!(parse_desktops("desktops Ace Nova").unwrap(), vec!["Ace".to_string(), "Nova".to_string()]);
+        assert!(parse_desktops("err unknown verb: desktops").is_none());
+    }
+
+    #[test]
+    fn desktop_args_take_numbers_or_names() {
+        let names: Vec<String> = ["Ace", "Nova", "Pebble"].iter().map(|s| s.to_string()).collect();
+        assert_eq!(desktop_arg(&Json::Num(2.0), &names), Ok(2));
+        assert_eq!(desktop_arg(&Json::from("nova"), &names), Ok(2));
+        assert_eq!(desktop_arg(&Json::from("3"), &names), Ok(3));
+        assert!(desktop_arg(&Json::Num(4.0), &names).is_err());
+        assert!(desktop_arg(&Json::Num(0.0), &names).is_err());
+        assert!(desktop_arg(&Json::from("Groky"), &names).unwrap_err().contains("Ace, Nova, Pebble"));
     }
 }

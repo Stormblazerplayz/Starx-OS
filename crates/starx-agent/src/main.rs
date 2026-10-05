@@ -212,6 +212,13 @@ fn main() {
         env!("CARGO_PKG_VERSION"),
         ctx.ident.name()
     ));
+    if sys::is_root() {
+        match sys::loopback_up() {
+            Ok(true) => log("brought the loopback interface (127.0.0.1) up"),
+            Ok(false) => {}
+            Err(e) => log(&format!("could not check the loopback interface: {e}")),
+        }
+    }
     let proxy_port = ctx.cfg.proxy_port;
     let reactor = match link::Reactor::new(ctx, mode, proxy_port) {
         Ok(r) => r,

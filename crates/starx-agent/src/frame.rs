@@ -32,6 +32,7 @@ pub fn known_kind(k: u8) -> bool {
     matches!(k, MSG | MSGPART | OPEN..=CREDIT)
 }
 
+#[allow(dead_code)] // for debugging sessions
 pub fn kind_name(k: u8) -> &'static str {
     match k {
         MSG => "MSG",
@@ -85,10 +86,6 @@ impl Decoder {
             self.pos = 0;
         }
         self.buf.extend_from_slice(data);
-    }
-
-    pub fn buffered(&self) -> usize {
-        self.buf.len() - self.pos
     }
 
     /// The next complete frame, if one is buffered.

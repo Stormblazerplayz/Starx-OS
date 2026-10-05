@@ -139,6 +139,11 @@ pub fn init_main() -> ! {
         }
     }
     std::env::set_var("PATH", "/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin");
+    match sys::loopback_up() {
+        Ok(true) => println!("starx-agent test init: loopback up"),
+        Ok(false) => {}
+        Err(e) => println!("starx-agent test init: loopback: {e}"),
+    }
     let cmdline = std::fs::read_to_string("/proc/cmdline").unwrap_or_default();
     let what = cmdline
         .split_whitespace()

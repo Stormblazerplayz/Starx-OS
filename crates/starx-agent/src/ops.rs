@@ -38,10 +38,10 @@ pub fn handle(ctx: &Ctx, op: &str, a: &Json) -> Result<Json, String> {
 
 pub const OPS: &[&str] = &[
     "hello", "ping", "ops", "exec", "read_file", "write_file", "list_dir", "sysinfo",
-    "ui.desktop", "ui.windows", "ui.focus", "ui.close", "ui.launch",
+    "ui.desktop", "ui.desktops", "ui.windows", "ui.focus", "ui.close", "ui.launch",
     "clipboard.get", "clipboard.set",
     "browser.open", "browser.read", "browser.click", "browser.type", "browser.back", "browser.forward",
-    "browser.reload", "browser.scroll", "browser.tabs", "browser.tab", "browser.close_tab",
+    "browser.reload", "browser.scroll", "browser.tabs", "browser.tab", "browser.close_tab", "browser.dialog",
     "power.shutdown", "power.reboot",
 ];
 
@@ -655,10 +655,28 @@ fn power(reboot: bool) -> Result<Json, String> {
         // Let the reply reach the host first.
         std::thread::sleep(Duration::from_millis(400));
         crate::log(if reboot { "rebooting on request" } else { "powering off on request" });
-        let systemd = std::path::Path::new("/run/systemd/system").exists();
-        if systemd {
+        if sys::pid() == 1 {
+            // The test init: nothing else to stop.
+            sys::sync_disks();
+            if reboot {
+                let _ = sys::hard_restart();
+            } else {
+                let _ = sys::debug_exit(0);
+            }
+        }
+        let init = std::fs::read_to_string("/proc/1/comm").unwrap_or_default();
+        let asked = if init.trim() == "starx-init" || std::path::Path::new("/run/starx-lite").is_dir() {
+            // Starx Lite's init stops every service, syncs and powers off
+            // through orbitvm's exit port itself.
+            sys::signal_init(if reboot { sys::SIGTERM } else { sys::SIGUSR2 }).is_ok()
+        } else if std::path::Path::new("/run/systemd/system").exists() {
             let verb = if reboot { "reboot" } else { "poweroff" };
-            let _ = Command::new("systemctl").arg("--no-block").arg(verb).status();
+            Command::new("systemctl").arg("--no-block").arg(verb).status().map(|s| s.success()).unwrap_or(false)
+        } else {
+            let verb = if reboot { "/sbin/reboot" } else { "/sbin/poweroff" };
+            Command::new(verb).status().map(|s| s.success()).unwrap_or(false)
+        };
+        if asked {
             // A clean shutdown that has not finished in a minute is stuck.
             std::thread::sleep(Duration::from_secs(60));
             crate::log("clean shutdown did not finish in 60 s; forcing it");

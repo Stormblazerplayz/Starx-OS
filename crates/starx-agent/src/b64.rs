@@ -20,6 +20,7 @@ pub fn encode(data: &[u8]) -> String {
 }
 
 /// Encoded length of `n` bytes.
+#[allow(dead_code)] // used by the tests
 pub fn encoded_len(n: usize) -> usize {
     n.div_ceil(3) * 4
 }

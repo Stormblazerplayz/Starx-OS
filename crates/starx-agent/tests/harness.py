@@ -374,7 +374,13 @@ class FakeCompositor:
                 except OSError:
                     pass
 
+    NAMES = ["Ace", "Nova", "Pebble", "Lumen"]
+
     def handle(self, v):
+        if v == "desktops":
+            return "desktops " + " ".join(self.NAMES)
+        if v.startswith("workspace ") and v.split(" ", 1)[1] in self.NAMES:
+            v = "workspace %d" % (self.NAMES.index(v.split(" ", 1)[1]) + 1)
         if v == "list":
             if not self.windows:
                 return "ok none"
@@ -723,6 +729,9 @@ def t_ui_windows(h, ctx):
     check(set(w) == {"a1", "b2", "c3"}, w)
     check(w["a1"]["focused"] and w["a1"]["app_id"] == "foot" and w["a1"]["desktop"] == 1, w["a1"])
     check(w["b2"]["desktop"] == 2 and w["b2"]["title"] == "Starx \u2014 Firefox" and w["b2"]["w"] == 1280, w["b2"])
+    check(w["b2"]["desktop_name"] == "Nova" and w["a1"]["desktop_name"] == "Ace", w)
+    r = h.ok("ui.desktops")
+    check([d["name"] for d in r["desktops"]] == ["Ace", "Nova", "Pebble", "Lumen"] and r["current"] == 1, r)
     check(w["c3"]["minimized"] and w["c3"]["app_id"] == "", w["c3"])
     return "3 windows parsed"
 
@@ -734,10 +743,12 @@ def t_ui_actions(h, ctx):
     check(fc.log[-1] == "focus b2", fc.log[-3:])
     r = h.request("ui.focus", window="zz")
     check(not r["ok"] and "no window zz" in r["error"], r)
+    r = h.ok("ui.desktop", n="Lumen")
+    check(r["n"] == 4 and r["name"] == "Lumen" and fc.current == 4, r)
     r = h.ok("ui.desktop", n=3)
-    check(r["n"] == 3 and fc.current == 3, r)
+    check(r["n"] == 3 and r["name"] == "Pebble" and fc.current == 3, r)
     r = h.request("ui.desktop", n=9)
-    check(not r["ok"], r)
+    check(not r["ok"] and "Ace, Nova, Pebble, Lumen" in r["error"], r)
     h.ok("ui.close", window="c3")
     check(fc.log[-1] == "close c3", fc.log[-3:])
     # A string "id" with a numeric request id cannot both exist; the raw
@@ -759,7 +770,7 @@ def t_ui_actions(h, ctx):
 @test("ui")
 def t_ui_launch_program(h, ctx):
     t = time.time()
-    r = h.ok("ui.launch", app="sleep", args=["1"], desktop=2, timeout=30)
+    r = h.ok("ui.launch", app="sleep", args=["1"], desktop="Nova", timeout=30)
     check(r["pid"] > 0 and ctx["comp"].current == 2, r)
     return "pid %d on desktop 2 (%.1fs)" % (r["pid"], time.time() - t)
 
@@ -1088,16 +1099,32 @@ def t_browser_form(h, ctx):
 
 
 @test("browser")
-def t_browser_alert(h, ctx):
+def t_browser_dialogs(h, ctx):
     h.ok("browser.open", url=SITE + "/form.html")
     r = h.ok("browser.read")
-    n = [b for b in r["buttons"] if b["text"] == "Show alert"][0]["n"]
-    r = h.request("browser.click", n=n)
+    btn = {b["text"]: b["n"] for b in r["buttons"]}
+    # alert: reported on the click's reply, blocks other ops until answered.
+    r = h.ok("browser.click", n=btn["Show alert"])
+    check(r.get("dialog") == "Hello from an alert", r)
     r2 = h.request("browser.read")
-    msgs = json.dumps([r, r2])
-    check(r2["ok"] or "Hello from an alert" in msgs, msgs)
-    r3 = h.ok("browser.read")
-    return "alert surfaced/dismissed: %s" % (r.get("error") or r2.get("error") or "no error")
+    check(not r2["ok"] and "Hello from an alert" in r2["error"] and "browser.dialog" in r2["error"], r2)
+    r3 = h.ok("browser.dialog")
+    check(r3["answered"] == "Hello from an alert" and r3["accepted"], r3)
+    h.ok("browser.read")
+    # confirm: the model's answer is the one that counts.
+    r = h.ok("browser.click", n=btn["Delete everything"])
+    check(r.get("dialog") == "Really delete?", r)
+    r = h.ok("browser.dialog", accept=False)
+    check(r["title"] == "Cancelled", r)
+    h.ok("browser.read")
+    # prompt: text typed into it.
+    r = h.ok("browser.click", n=btn["Ask name"])
+    check(r.get("dialog") == "Your name?", r)
+    r = h.ok("browser.dialog", accept=True, text="Groky")
+    check(r["title"] == "Name: Groky", r)
+    r = h.request("browser.dialog")
+    check(not r["ok"] and "no dialog" in r["error"], r)
+    return "alert / confirm (dismissed) / prompt (answered) all left to the caller"
 
 
 @test("browser")
@@ -1136,13 +1163,95 @@ def t_browser_errors(h, ctx):
     return "proxy refusal and bad input reported plainly: %s" % r["error"]
 
 
+# --------------------------------------------------------------------- tests: robustness
+
+@test("robust")
+def t_fuzz_link(h, ctx):
+    rnd = random.Random(1234)
+    kinds = [MSG, MSGPART, OPEN, OPENED, REFUSED, DATA, EOF, CLOSE, CREDIT, 0x00, 0x03, 0x17, 0xFF]
+    sent = 0
+    for i in range(3000):
+        k = rnd.choice(kinds)
+        chan = rnd.choice([0, 1, 2, 3, 99, 0xFFFFFFFF, rnd.getrandbits(32)])
+        n = rnd.choice([0, 1, 4, 5, 17, 300, 4096])
+        payload = bytes(rnd.getrandbits(8) for _ in range(n))
+        if k == MSG and rnd.random() < 0.3:
+            payload = json.dumps({"id": "fz%d" % i, "op": rnd.choice(["exec", "read_file", "ui.focus", "browser.click", "x"]),
+                                  "cmd": None, "path": 5, "n": "abc"}).encode()
+        if rnd.random() < 0.05:
+            h.send_raw(payload)  # not even a frame
+        else:
+            h.send_frame(k, chan, payload)
+        sent += 1
+    # The MSGPART pieces above may still be waiting for their last piece; a
+    # whole message must get through regardless.
+    time.sleep(1)
+    r = h.ok("ping", timeout=30)
+    check(ctx["agent"].poll() is None, "agent died")
+    return "%d random frames/bytes; still answering" % sent
+
+
+@test("robust")
+def t_credit_overrun(h, ctx):
+    # A host that ignores the credit window must not make the agent buffer
+    # without limit: it closes that channel and carries on.
+    s = socket.socket()
+    s.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)  # little kernel buffering
+    s.settimeout(10)
+    s.connect(("127.0.0.1", PROXY_PORT))
+    s.sendall(b"CONNECT echo.test:%d HTTP/1.1\r\n\r\n" % ECHO_PORT)
+    resp = s.recv(39)
+    check(resp.startswith(b"HTTP/1.1 200"), resp)
+    chan = max(h.chans)  # the newest channel is ours
+    for _ in range(160):  # 10 MiB while the browser reads nothing: far past one window
+        if chan not in h.chans:
+            break
+        h.send_frame(DATA, chan, b"x" * 65536)
+    deadline = time.time() + 10
+    while chan in h.chans and time.time() < deadline:
+        time.sleep(0.1)
+    check(chan not in h.chans, "agent did not close the overrun channel")
+    s.close()
+    h.ok("ping")
+    return "overrun channel %d closed, agent fine" % chan
+
+
+@test("robust")
+def t_stdio_transport(h, ctx):
+    p = subprocess.Popen([AGENT, "--stdio", "--proxy-port", "0"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                         stderr=subprocess.DEVNULL, env=dict(os.environ, HOME=os.path.join(WORK, "home")))
+
+    def frame():
+        hdr = p.stdout.read(9)
+        ln, kind, chan = struct.unpack("<IBI", hdr)
+        return kind, chan, p.stdout.read(ln - 5)
+    kind, chan, payload = frame()
+    hello = json.loads(payload)
+    check(kind == MSG and hello["event"] == "hello", hello)
+    msg = json.dumps({"id": 5, "op": "exec", "cmd": "echo via stdio"}).encode()
+    p.stdin.write(struct.pack("<IBI", len(msg) + 5, MSG, 0) + msg)
+    p.stdin.flush()
+    kind, chan, payload = frame()
+    r = json.loads(payload)
+    check(r["id"] == 5 and r["stdout"] == "via stdio\n", r)
+    p.stdin.close()
+    code = p.wait(10)
+    check(code == 0, "exit code %s" % code)
+    return "hello, exec, clean exit on stdin EOF"
+
+
 # --------------------------------------------------------------------- tests: memory
 
 @test("memory")
 def t_memory(h, ctx):
     rss = rss_kb(ctx["agent"].pid)
-    check(rss < 15 * 1024, "agent RSS %d KB" % rss)
-    return "agent RSS %d KB after all tests" % rss
+    peak = 0
+    with open("/proc/%d/status" % ctx["agent"].pid) as f:
+        for line in f:
+            if line.startswith("VmHWM:"):
+                peak = int(line.split()[1])
+    check(peak < 15 * 1024, "agent peak RSS %d KB" % peak)
+    return "agent RSS now %d KB, peak %d KB over the whole run (target < 15360)" % (rss, peak)
 
 
 # --------------------------------------------------------------------- runner

@@ -93,7 +93,53 @@ extern "C" {
         data: *const c_void,
     ) -> c_int;
     fn umask(mask: u32) -> u32;
+    fn socket(domain: c_int, ty: c_int, proto: c_int) -> c_int;
+    fn ioctl(fd: c_int, req: c_ulong, ...) -> c_int;
 }
+
+/// struct ifreq: the interface name, then a union whose first member we use
+/// is the flags short. 40 bytes on x86-64.
+#[repr(C)]
+struct IfReq {
+    name: [u8; 16],
+    flags: i16,
+    _pad: [u8; 22],
+}
+
+/// Bring the loopback interface up if it is down. The guest has no network
+/// card and possibly nothing else that would do it, and 127.0.0.1 is where
+/// the proxy, Marionette and Firefox meet. Returns true if it was down.
+pub fn loopback_up() -> io::Result<bool> {
+    const AF_INET: c_int = 2;
+    const SOCK_DGRAM: c_int = 2;
+    const SIOCGIFFLAGS: c_ulong = 0x8913;
+    const SIOCSIFFLAGS: c_ulong = 0x8914;
+    const IFF_UP: i16 = 0x1;
+    const IFF_RUNNING: i16 = 0x40;
+    unsafe {
+        let fd = cvt(socket(AF_INET, SOCK_DGRAM | O_CLOEXEC, 0))?;
+        let mut req = IfReq { name: [0; 16], flags: 0, _pad: [0; 22] };
+        req.name[..2].copy_from_slice(b"lo");
+        let r = (|| {
+            cvt(ioctl(fd, SIOCGIFFLAGS, &mut req as *mut IfReq))?;
+            if req.flags & IFF_UP != 0 {
+                return Ok(false);
+            }
+            req.flags |= IFF_UP | IFF_RUNNING;
+            cvt(ioctl(fd, SIOCSIFFLAGS, &mut req as *mut IfReq))?;
+            Ok(true)
+        })();
+        close(fd);
+        r
+    }
+}
+
+/// Ask PID 1 for something with a signal (Starx Lite's init: SIGUSR2 powers
+/// off, SIGTERM reboots).
+pub fn signal_init(sig: c_int) -> io::Result<()> {
+    unsafe { cvt(kill(1, sig)).map(|_| ()) }
+}
+pub const SIGUSR2: c_int = 12;
 
 fn cvt(r: c_int) -> io::Result<c_int> {
     if r < 0 {

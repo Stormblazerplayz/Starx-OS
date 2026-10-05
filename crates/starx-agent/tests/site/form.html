@@ -20,6 +20,8 @@
   <p><input type="hidden" name="secret" value="hidden-field-must-not-list"></p>
   <p><button type="submit">Create account</button> <input type="reset" value="Start over"></p>
 </form>
-<p><button onclick="alert('Hello from an alert')">Show alert</button></p>
+<p><button onclick="alert('Hello from an alert')">Show alert</button>
+   <button onclick="document.title = confirm('Really delete?') ? 'Confirmed' : 'Cancelled'">Delete everything</button>
+   <button onclick="document.title = 'Name: ' + prompt('Your name?', 'nobody')">Ask name</button></p>
 </body>
 </html>

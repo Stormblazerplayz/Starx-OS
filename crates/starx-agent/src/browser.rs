@@ -40,6 +40,8 @@ pub fn new_shared() -> Shared {
     Mutex::new(Browser::default())
 }
 
+const DIALOG_OPEN: &str = "the page has a dialog open; answer it first with browser.dialog (accept true/false)";
+
 fn err(e: MnError) -> String {
     if e.is_conn() {
         return format!("lost the connection to Firefox ({}); try again", e.message);
@@ -48,7 +50,8 @@ fn err(e: MnError) -> String {
     match e.error.as_str() {
         "stale element reference" => "that element is no longer on the page; call browser.read again".into(),
         "no such window" => "that tab was closed".into(),
-        "unexpected alert open" => format!("the page has a dialog open: {m}"),
+        // handle() adds the dialog's text.
+        "unexpected alert open" => DIALOG_OPEN.to_string(),
         "timeout" => format!("Firefox timed out: {m}"),
         _ => {
             if m.is_empty() {
@@ -401,7 +404,10 @@ impl Browser {
         let mut m = Marionette::connect(port, Duration::from_secs(5)).map_err(err)?;
         let caps = Json::obj()
             .with("pageLoadStrategy", "normal")
-            .with("unhandledPromptBehavior", "dismiss and notify")
+            // Dialogs stay up until a model answers them (browser.dialog): a
+            // confirm() that was dismissed behind its back would be a choice
+            // made for it.
+            .with("unhandledPromptBehavior", "ignore")
             .with("timeouts", Json::obj().with("implicit", 0).with("pageLoad", 45000).with("script", 30000));
         let r = m.cmd("WebDriver:NewSession", caps, Duration::from_secs(30));
         let r = match r {
@@ -446,6 +452,8 @@ impl Browser {
         match self.visibility() {
             Ok(v) if v == "visible" => return Ok(()),
             Err(e) if e.is_conn() => return Err(err(e)),
+            // A dialog is up in this tab: it is the one that matters now.
+            Err(e) if e.error == "unexpected alert open" => return Ok(()),
             _ => {}
         }
         let original = self.handle.clone();
@@ -509,9 +517,25 @@ impl Browser {
         while t.elapsed() < Duration::from_secs(20) {
             match self.script("return document.readyState", vec![], 10) {
                 Ok(v) if v.as_str() == Some("complete") => return,
-                Err(e) if e.is_conn() => return,
+                Err(e) if e.is_conn() || e.error == "unexpected alert open" => return,
                 _ => std::thread::sleep(Duration::from_millis(250)),
             }
+        }
+    }
+
+    /// The text of a dialog (alert / confirm / prompt) the page has open.
+    fn dialog_text(&mut self) -> Option<String> {
+        match self.cmd("WebDriver:GetAlertText", Json::obj(), 10) {
+            Ok(v) => Some(v.get("value").cloned().unwrap_or(v).as_str().unwrap_or("").to_string()),
+            Err(_) => None,
+        }
+    }
+
+    /// Put an open dialog's text on a reply, so the model knows to answer it.
+    fn note_dialog(&mut self, r: &mut Json) {
+        if let Some(t) = self.dialog_text() {
+            r.set("dialog", t);
+            r.set("note", "the page opened a dialog; answer it with browser.dialog (accept true/false)");
         }
     }
 
@@ -543,6 +567,12 @@ pub fn handle(ctx: &Ctx, op: &str, a: &Json) -> Result<Json, String> {
             b.mn = None;
             run(&mut b, ctx, op, a)
         }
+        Err(e) if e == DIALOG_OPEN => match b.dialog_text() {
+            Some(t) => Err(format!(
+                "the page has a dialog open saying \"{t}\"; answer it first with browser.dialog (accept true/false)"
+            )),
+            None => Err(e),
+        },
         r => r,
     }
 }
@@ -576,9 +606,27 @@ fn run(b: &mut Browser, ctx: &Ctx, op: &str, a: &Json) -> Result<Json, String> {
             if let Some(n) = note {
                 r.set("note", n);
             }
+            b.note_dialog(&mut r);
             Ok(r)
         }
         "browser.read" => read(b, ctx, a),
+        "browser.dialog" => {
+            let Some(text) = b.dialog_text() else {
+                return Err("no dialog is open".into());
+            };
+            if let Some(t) = a.str_arg("text") {
+                b.cmd("WebDriver:SendAlertText", Json::obj().with("text", t), 10).map_err(err)?;
+            }
+            let accept = a.bool_arg("accept").unwrap_or(true);
+            let cmd = if accept { "WebDriver:AcceptAlert" } else { "WebDriver:DismissAlert" };
+            b.cmd(cmd, Json::obj(), 10).map_err(err)?;
+            b.settle();
+            let mut r = b.where_now();
+            r.set("answered", text);
+            r.set("accepted", accept);
+            b.note_dialog(&mut r);
+            Ok(r)
+        }
         "browser.click" => {
             let n = n_arg(a)?;
             b.follow_visible_tab()?;
@@ -613,6 +661,7 @@ fn run(b: &mut Browser, ctx: &Ctx, op: &str, a: &Json) -> Result<Json, String> {
             if via != "click" {
                 r.set("via", via);
             }
+            b.note_dialog(&mut r);
             Ok(r)
         }
         "browser.type" => type_into(b, a),
@@ -632,7 +681,9 @@ fn run(b: &mut Browser, ctx: &Ctx, op: &str, a: &Json) -> Result<Json, String> {
                 }
                 Err(e) => return Err(err(e)),
             }
-            Ok(b.where_now())
+            let mut r = b.where_now();
+            b.note_dialog(&mut r);
+            Ok(r)
         }
         "browser.scroll" => {
             b.follow_visible_tab()?;
@@ -841,6 +892,7 @@ fn type_into(b: &mut Browser, a: &Json) -> Result<Json, String> {
     if via == "script" {
         r.set("via", via);
     }
+    b.note_dialog(&mut r);
     Ok(r)
 }
 

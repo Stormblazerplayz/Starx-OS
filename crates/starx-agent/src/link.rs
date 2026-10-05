@@ -39,13 +39,13 @@ pub enum LinkMode {
 
 pub enum Outgoing {
     Reply(Json, Result<Json, String>),
-    Event(Json),
 }
 
+/// What keeps the link's descriptors open (dropped = closed).
 enum Keep {
     Device(#[allow(dead_code)] OwnedFd),
     Stdio,
-    Tcp(TcpStream),
+    Tcp(#[allow(dead_code)] TcpStream),
 }
 
 struct LinkIo {
@@ -171,6 +171,22 @@ impl Client {
     }
 }
 
+fn bind_proxy(port: u16, say_failure: bool) -> Option<TcpListener> {
+    match TcpListener::bind(("127.0.0.1", port)) {
+        Ok(l) => {
+            let _ = l.set_nonblocking(true);
+            crate::log(&format!("web proxy on 127.0.0.1:{port}"));
+            Some(l)
+        }
+        Err(e) => {
+            if say_failure {
+                crate::log(&format!("web proxy cannot listen on 127.0.0.1:{port} yet ({e}); retrying every 2 s"));
+            }
+            None
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 enum Tag {
     Link,
@@ -208,21 +224,7 @@ impl Reactor {
     pub fn new(ctx: Arc<Ctx>, mode: LinkMode, proxy_port: u16) -> Result<Reactor, String> {
         let (tx, rx) = mpsc::channel();
         let (wake_r, wake_w) = sys::pipe().map_err(|e| format!("pipe: {e}"))?;
-        let proxy = if proxy_port != 0 {
-            match TcpListener::bind(("127.0.0.1", proxy_port)) {
-                Ok(l) => {
-                    let _ = l.set_nonblocking(true);
-                    crate::log(&format!("web proxy on 127.0.0.1:{proxy_port}"));
-                    Some(l)
-                }
-                Err(e) => {
-                    crate::log(&format!("web proxy could not listen on 127.0.0.1:{proxy_port}: {e}"));
-                    None
-                }
-            }
-        } else {
-            None
-        };
+        let proxy = if proxy_port != 0 { bind_proxy(proxy_port, true) } else { None };
         let link_listener = match &mode {
             LinkMode::Tcp(port) => {
                 let l = TcpListener::bind(("127.0.0.1", *port)).map_err(|e| format!("link listen on {port}: {e}"))?;
@@ -255,10 +257,6 @@ impl Reactor {
             inflight: Arc::new(AtomicUsize::new(0)),
             skipped_reported: 0,
         })
-    }
-
-    pub fn sender(&self) -> (mpsc::Sender<Outgoing>, i32) {
-        (self.tx.clone(), self.wake_w)
     }
 
     // ------------------------------------------------------------ link
@@ -603,11 +601,8 @@ impl Reactor {
                 break;
             }
         }
-        while let Ok(o) = self.rx.try_recv() {
-            match o {
-                Outgoing::Reply(id, r) => self.reply(id, r),
-                Outgoing::Event(e) => self.send_json(&e),
-            }
+        while let Ok(Outgoing::Reply(id, r)) = self.rx.try_recv() {
+            self.reply(id, r);
         }
     }
 
@@ -1053,6 +1048,7 @@ impl Reactor {
         let mut fds: Vec<PollFd> = Vec::with_capacity(64);
         let mut tags: Vec<Tag> = Vec::with_capacity(64);
         let mut last_tick = Instant::now();
+        let mut proxy_retry = Instant::now();
         loop {
             self.try_link_up();
             if let (Some(l), None) = (self.link_listener.as_ref(), self.link.as_ref()) {
@@ -1168,6 +1164,10 @@ impl Reactor {
             if last_tick.elapsed() >= Duration::from_millis(500) {
                 last_tick = Instant::now();
                 self.timeouts();
+                if self.proxy.is_none() && self.ctx.cfg.proxy_port != 0 && proxy_retry.elapsed() >= Duration::from_secs(2) {
+                    proxy_retry = Instant::now();
+                    self.proxy = bind_proxy(self.ctx.cfg.proxy_port, false);
+                }
             }
             // Give back memory a burst of clients left behind.
             while matches!(self.clients.last(), Some(None)) {
