@@ -523,7 +523,9 @@ fn write_file(ctx: &Ctx, a: &Json) -> Result<Json, String> {
     let data = crate::b64::decode(a.str_arg("data_b64").ok_or("write_file needs \"data_b64\"")?)?;
     let append = a.bool_arg("append").unwrap_or(false);
     ctx.ident.enter_fs()?;
-    if a.bool_arg("mkdirs").unwrap_or(false) {
+    // Missing folders are made (as the user): "write notes/today.txt" means
+    // that, and the orbit runtime found callers expect it. mkdirs:false opts out.
+    if a.bool_arg("mkdirs").unwrap_or(true) {
         if let Some(parent) = std::path::Path::new(&path).parent() {
             std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
         }
