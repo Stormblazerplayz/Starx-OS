@@ -226,6 +226,15 @@ fn base_env(ctx: &Ctx, home: &str, user: &str, shell: &str) -> Vec<(String, Stri
         if Some(s.uid) == ctx.ident.uid() || ctx.ident.uid().is_none() {
             env.push(("XDG_RUNTIME_DIR".into(), s.runtime_dir.clone()));
             env.push(("WAYLAND_DISPLAY".into(), s.wayland.clone()));
+            env.push(("XDG_SESSION_TYPE".into(), "wayland".into()));
+            env.push(("GDK_BACKEND".into(), "wayland".into()));
+            env.push(("QT_QPA_PLATFORM".into(), "wayland".into()));
+            env.push(("MOZ_ENABLE_WAYLAND".into(), "1".into()));
+            env.push(("GTK_THEME".into(), "Adwaita:dark".into()));
+            let bus = format!("{}/bus", s.runtime_dir);
+            if std::path::Path::new(&bus).exists() {
+                env.push(("DBUS_SESSION_BUS_ADDRESS".into(), format!("unix:path={bus}")));
+            }
         }
     }
     env
