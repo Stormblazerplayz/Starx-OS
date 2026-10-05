@@ -18,7 +18,11 @@ $wsl = '/mnt/c/Users/Stormblazer/Documents/Projects'
 wsl -d Ubuntu -- bash "$wsl/Starx/crates/starx-agent/tests/vm/make-data-disk.sh" "$wsl/OrbitPC/guest/lite/bin/starx-agent" "$wsl/OrbitPC/run/starx-agent/lite/data.img" 512M | Out-Host
 
 $name = 'agentlite'
-$cmdline = 'console=ttyS0,115200 acpi=off nolapic noapic pci=conf1 no_timer_check io_delay=none loglevel=4 starx.lite=1 starx.data=/dev/vdb starx.desktops=Ace,Nova,Pebble,Lumen'
+# starx.offline=1: the agent's proxy opens loopback destinations only, so
+# Firefox's own background requests (see run-firefox-contacts.sh) never leave
+# the guest during a test. Without it, the 05:07/05:09 test boots let 6 or so
+# Firefox requests out to Mozilla/Google through orbitvm.
+$cmdline = 'console=ttyS0,115200 acpi=off nolapic noapic pci=conf1 no_timer_check io_delay=none loglevel=4 starx.lite=1 starx.data=/dev/vdb starx.desktops=Ace,Nova,Pebble,Lumen starx.offline=1'
 $out = Join-Path $run 'lite-out.txt'
 $err = Join-Path $run 'lite-err.txt'
 $a = @('orbitvm.dll', 'boot', '--name', $name, '--kernel', "`"$lite\vmlinuz`"", '--initrd', "`"$lite\initrd.img`"",

@@ -915,6 +915,40 @@ def t_proxy_client_aborts(h, ctx):
 
 
 @test("proxy")
+def t_proxy_offline_mode(h, ctx):
+    # --offline (or starx.offline=1 on the kernel command line): only loopback
+    # destinations are opened; everything else is refused in the guest and
+    # never reaches the host.
+    a3 = start_agent(args=["--offline"], link_port=LINK_PORT + 200, proxy_port=PROXY_PORT + 200)
+    try:
+        h3 = Host(LINK_PORT + 200)
+        e = h3.event("hello")
+        check(e.get("offline") is True, e)
+
+        def get(url):
+            s = socket.create_connection(("127.0.0.1", PROXY_PORT + 200), timeout=10)
+            s.sendall(("GET %s HTTP/1.1\r\nHost: x\r\n\r\n" % url).encode())
+            resp = b""
+            while True:
+                d = s.recv(65536)
+                if not d:
+                    break
+                resp += d
+            s.close()
+            return resp
+        r = get(SITE + "/page2.html")
+        check(r.startswith(b"HTTP/1.1 502") and b"offline mode" in r, r[:200])
+        r = get("http://127.0.0.1:%d/page2.html" % WEB_PORT)
+        check(b"second page" in r, r[:200])
+        check(h3.opens == ["127.0.0.1:%d" % WEB_PORT], h3.opens)
+        h3.close()
+        return "site.test refused in the guest; 127.0.0.1 allowed; host saw only %s" % h3.opens
+    finally:
+        a3.terminate()
+        a3.wait(5)
+
+
+@test("proxy")
 def t_proxy_curl(h, ctx):
     if not shutil.which("curl"):
         return "no curl"

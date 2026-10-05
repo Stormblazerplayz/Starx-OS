@@ -171,6 +171,12 @@ impl Client {
     }
 }
 
+/// `127.0.0.1:port`, `localhost:port`, `[::1]:port`.
+pub fn is_loopback_target(target: &str) -> bool {
+    let host = target.rsplit_once(':').map(|(h, _)| h).unwrap_or(target);
+    host == "localhost" || host == "[::1]" || host.starts_with("127.")
+}
+
 fn bind_proxy(port: u16, say_failure: bool) -> Option<TcpListener> {
     match TcpListener::bind(("127.0.0.1", port)) {
         Ok(l) => {
@@ -218,6 +224,7 @@ pub struct Reactor {
     wake_w: i32,
     inflight: Arc<AtomicUsize>,
     skipped_reported: u64,
+    seen_targets: HashMap<String, Instant>,
 }
 
 impl Reactor {
@@ -256,6 +263,7 @@ impl Reactor {
             wake_w,
             inflight: Arc::new(AtomicUsize::new(0)),
             skipped_reported: 0,
+            seen_targets: HashMap::new(),
         })
     }
 
@@ -936,6 +944,12 @@ impl Reactor {
             self.respond_and_close(slot, 503, "the Orbit link to the host is down, so there is no internet right now");
             return;
         }
+        if self.ctx.cfg.offline && !is_loopback_target(&target) {
+            self.log_destination(&target, " - refused, offline mode");
+            self.respond_and_close(slot, 502, &format!("offline mode: {target} is not reached (starx.offline)"));
+            return;
+        }
+        self.log_destination(&target, "");
         let chan = self.alloc_chan();
         {
             let Some(c) = self.clients[slot].as_mut() else { return };
@@ -953,6 +967,23 @@ impl Reactor {
         }
         self.by_chan.insert(chan, slot);
         self.send_frame(frame::OPEN, chan, target.as_bytes());
+    }
+
+    /// Say where the proxy goes: each place once per 10 minutes, so the log
+    /// shows every destination without one line per connection.
+    fn log_destination(&mut self, target: &str, extra: &str) {
+        let now = Instant::now();
+        if self.seen_targets.len() > 512 {
+            self.seen_targets.clear();
+        }
+        let fresh = match self.seen_targets.get(target) {
+            Some(t) => now.duration_since(*t) > Duration::from_secs(600),
+            None => true,
+        };
+        if fresh {
+            self.seen_targets.insert(target.to_string(), now);
+            crate::log(&format!("proxy: {target}{extra}"));
+        }
     }
 
     fn respond_and_close(&mut self, slot: usize, code: u16, msg: &str) {

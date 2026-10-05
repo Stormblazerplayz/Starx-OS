@@ -115,6 +115,7 @@ pub fn hello(ctx: &Ctx) -> Json {
         .with("user", ctx.ident.name())
         .with("proxy", if ctx.cfg.proxy_port != 0 { Json::from(format!("127.0.0.1:{}", ctx.cfg.proxy_port)) } else { Json::Null })
         .with("features", Json::Arr(vec![Json::from("msgpart")]))
+        .with("offline", ctx.cfg.offline)
 }
 
 // ---------------------------------------------------------------- output fitting

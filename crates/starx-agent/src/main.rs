@@ -26,6 +26,16 @@ pub struct Config {
     pub proxy_port: u16,
     pub marionette_port: u16,
     pub firefox: Option<String>,
+    /// The proxy reaches loopback addresses only (tests): `--offline`,
+    /// STARX_AGENT_OFFLINE=1, or `starx.offline=1` on the kernel command line.
+    pub offline: bool,
+}
+
+/// `starx.offline=1` (or `starx.offline`) on the kernel command line.
+pub fn offline_from_cmdline() -> bool {
+    std::fs::read_to_string("/proc/cmdline")
+        .map(|c| c.split_whitespace().any(|w| w == "starx.offline" || w == "starx.offline=1"))
+        .unwrap_or(false)
 }
 
 pub struct Ctx {
@@ -94,6 +104,9 @@ options:
   --firefox PATH         the Firefox binary (default /opt/firefox/firefox)
   --user NAME            who requests run as (default orbit; only used when
                          the agent runs as root - it never runs them as root)
+  --offline              the proxy reaches loopback addresses only (tests;
+                         also STARX_AGENT_OFFLINE=1 or starx.offline=1 on the
+                         kernel command line)
 ";
 
 fn main() {
@@ -104,7 +117,12 @@ fn main() {
         selftest::init_main();
     }
     let mut mode = link::LinkMode::Device("/dev/hvc0".into());
-    let mut cfg = Config { proxy_port: 3128, marionette_port: 2828, firefox: None };
+    let mut cfg = Config {
+        proxy_port: 3128,
+        marionette_port: 2828,
+        firefox: None,
+        offline: offline_from_cmdline() || std::env::var("STARX_AGENT_OFFLINE").map(|v| v != "0").unwrap_or(false),
+    };
     let mut user = "orbit".to_string();
     let mut sub: Option<String> = None;
     let mut rest: Vec<String> = Vec::new();
@@ -128,6 +146,7 @@ fn main() {
                 i += 1;
             }
             "--stdio" => mode = link::LinkMode::Stdio,
+            "--offline" => cfg.offline = true,
             "--tcp" => {
                 mode = link::LinkMode::Tcp(port(need(i), "--tcp"));
                 i += 1;
@@ -208,9 +227,10 @@ fn main() {
     }
 
     log(&format!(
-        "starx-agent {} starting; requests run as {}",
+        "starx-agent {} starting; requests run as {}{}",
         env!("CARGO_PKG_VERSION"),
-        ctx.ident.name()
+        ctx.ident.name(),
+        if ctx.cfg.offline { "; OFFLINE: the proxy reaches loopback addresses only" } else { "" }
     ));
     if sys::is_root() {
         match sys::loopback_up() {

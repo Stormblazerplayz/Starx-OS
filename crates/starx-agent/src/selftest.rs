@@ -154,7 +154,7 @@ pub fn init_main() -> ! {
     let ident = users::Identity::resolve("orbit");
     let ctx = std::sync::Arc::new(Ctx {
         ident,
-        cfg: crate::Config { proxy_port: 3128, marionette_port: 2828, firefox: None },
+        cfg: crate::Config { proxy_port: 3128, marionette_port: 2828, firefox: None, offline: crate::offline_from_cmdline() },
         msgpart: std::sync::atomic::AtomicBool::new(false),
         browser: crate::browser::new_shared(),
     });
