@@ -1,0 +1,104 @@
+--- a/crates/starx-shell/src/render.rs
++++ b/crates/starx-shell/src/render.rs
+@@ -242,6 +242,17 @@
+     pub net_chip: Rect,
+     pub bell_chip: Rect,
+     clock_chip: Rect,
++    /// Starx Lite: whose desktop this is, in a chip just before the clock.
++    /// Present only when the session named its desktops (one per bot).
++    desk: Option<(Rect, String)>,
++}
++
++/// How much room the desktop chip takes, so the window chips can leave it.
++pub fn desk_width(text: &Text, name: Option<&str>) -> f32 {
++    match name.filter(|n| !n.is_empty()) {
++        Some(n) => text.width(&short_title(n), 12.0, true) + 34.0 + 5.0,
++        None => 0.0,
++    }
+ }
+ 
+ /// Titles run long; a taskbar chip needs a recognisable prefix, not the whole
+@@ -385,7 +396,31 @@
+             bell_chip,
+             stat_chip,
+             clock_chip,
+-        }
++            desk: None,
++        }
++    }
++
++    /// Put the name of the desktop on screen in front of the clock.
++    ///
++    /// A step after `compute` rather than a part of it, because only Starx
++    /// Lite names its desktops and everything else about the bar is laid out
++    /// the same either way: the clock moves right by the chip's width, the bar
++    /// grows by the same, and nothing else moves.
++    pub fn with_desktop(mut self, text: &Text, name: Option<&str>) -> Self {
++        let Some(name) = name.filter(|n| !n.is_empty()) else { return self };
++        let label = short_title(name);
++        let w = text.width(&label, 12.0, true) + 34.0;
++        let r = self.clock_chip;
++        let (Some(chip), Some(clock)) = (
++            Rect::from_xywh(r.left(), r.top(), w, r.height()),
++            Rect::from_xywh(r.left() + w + 5.0, r.top(), r.width(), r.height()),
++        ) else {
++            return self;
++        };
++        self.clock_chip = clock;
++        self.width += w + 5.0;
++        self.desk = Some((chip, label));
++        self
+     }
+ 
+     /// What sits at this point, if anything.
+@@ -408,6 +443,9 @@
+         move_rect(&mut self.menu_btn);
+         move_rect(&mut self.stat_chip);
+         move_rect(&mut self.clock_chip);
++        if let Some((r, _)) = self.desk.as_mut() {
++            move_rect(r);
++        }
+         move_rect(&mut self.bell_chip);
+         move_rect(&mut self.net_chip);
+         if let Some(r) = self.vol_chip.as_mut() {
+@@ -1000,6 +1038,32 @@
+     let _ = (stats, bell); // still passed for API stability with callers
+     let chip_bg = solid(Color::from_rgba8(255, 255, 255, 16));
+ 
++    // Whose desktop this is (Starx Lite: one per bot). The chip of the
++    // window-chip family, with a small screen glyph in the accent colour where
++    // a window chip has its dot, so it reads as "this screen" rather than as
++    // one more open window.
++    if let Some((r, label)) = &layout.desk {
++        if let Some(p) = round_rect(*r, CHIP_RADIUS) {
++            fill(pm, &p, &chip_bg);
++        }
++        let (gx, gy) = (r.left() + 10.0, r.top() + r.height() * 0.5 - 5.0);
++        if let Some(p) = Rect::from_xywh(gx, gy, 12.0, 8.0).and_then(|q| round_rect(q, 2.0)) {
++            fill(pm, &p, &solid(accent));
++        }
++        if let Some(p) = Rect::from_xywh(gx + 4.0, gy + 9.0, 4.0, 1.6).and_then(|q| round_rect(q, 0.8)) {
++            fill(pm, &p, &solid(accent));
++        }
++        text.draw(
++            &mut pm.as_mut(),
++            label,
++            r.left() + 28.0,
++            r.top() + 19.5,
++            12.0,
++            true,
++            Color::from_rgba8(236, 240, 250, 255),
++        );
++    }
++
+     // Clock: time over date.
+     if let Some(p) = round_rect(layout.clock_chip, CHIP_RADIUS) {
+         fill(pm, &p, &chip_bg);
+@@ -1053,6 +1117,7 @@
+             net_chip: away,
+             bell_chip: away,
+             clock_chip: away,
++            desk: None,
+         }
+     }
+ 

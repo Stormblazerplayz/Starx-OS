@@ -26,6 +26,19 @@ The results go to `OrbitPC/guest/lite/`: `vmlinuz`, `initrd.img`,
 | `rootfs/` | How the root filesystem is cut from the ISO's: `keep.txt` (what Lite is for), `drop.txt` (what goes even if something asks for it), `delete.txt`, and `prune.py`, which works out everything else and then proves every program left still finds its libraries. `overlay/` is Lite's own files: branding, Firefox's settings, the start page. |
 | `test/` | `boot.ps1` boots it in orbitvm hidden and keeps the serial log; the `.script` files drive the serial shell; `shot-during.ps1` takes screenshots through orbitvm's control pipe; `new-sparse-disk.ps1` makes a test data disk. |
 
+## Changes outside lite/
+
+- `crates/starx-init`: the two Lite stages (committed with lite/).
+- `crates/starx-compositor` and `crates/starx-shell`: named desktops
+  (`STARX_DESKTOPS`, the `desktops` verb, `workspace <name>`, the desktop
+  chip by the clock), the punch-hole island off by default on Lite (it sat
+  over a browser's first tab), and a check that the screen is really showing
+  the desktop after a restart. Those files also carry other uncommitted work,
+  so these changes are kept as `patches/*.patch` as well; `build-lite.sh`
+  warns if they have gone missing (`git apply lite/patches/<name>.patch`).
+- `scripts/starxctl.py`: answers when run as root against another user's
+  desktop (the reply socket is handed to the desktop's owner).
+
 ## The two disks
 
 - **System disk** (`/dev/vda`, read-only): `starx-lite.sqfs`.

@@ -32,6 +32,21 @@ done
 [ -f "$HOME/.cargo/env" ] && source "$HOME/.cargo/env"
 START=$(date +%s)
 
+# Starx Lite's changes to the compositor and shell live in files that also
+# carry other uncommitted work, so they are kept as patches in lite/patches
+# too. If the working tree has lost them, say so before building without them.
+missing=""
+grep -q "fn desktop_names" "$REPO/crates/starx-compositor/src/main.rs" || missing="$missing compositor-main.patch"
+grep -q "fn check_scanout" "$REPO/crates/starx-compositor/src/drm.rs" || missing="$missing compositor-drm.patch"
+grep -q "fn island_wanted" "$REPO/crates/starx-shell/src/main.rs" || missing="$missing shell-main.patch"
+grep -q "fn with_desktop" "$REPO/crates/starx-shell/src/render.rs" || missing="$missing shell-render.patch"
+if [ -n "$missing" ]; then
+    echo "WARNING: the Starx Lite changes are missing from the compositor/shell sources:" >&2
+    echo "  $missing" >&2
+    echo "  re-apply with: git apply$(for p in $missing; do printf ' lite/patches/%s' "$p"; done)" >&2
+    echo "  (building anyway: no named desktops / island / scanout check in this image)" >&2
+fi
+
 if [ "$QUICK" = 0 ]; then
     bash "$HERE/build-kernel.sh"
 fi
@@ -44,7 +59,7 @@ else
     [ -d "$TREE/usr/bin" ] || { echo "no tree yet -- run without --quick once" >&2; exit 1; }
     echo ">> quick: refreshing starx-init and the Starx binaries in the last tree"
     install -m755 "$OUT/starx-init" "$TREE/usr/bin/starx-init"
-    install -m755 "$REPO/scripts/starxctl.py" "$TREE/usr/bin/starxctl"
+    [ -f "$REPO/scripts/starxctl.py" ] && install -m755 "$REPO/scripts/starxctl.py" "$TREE/usr/bin/starxctl"
     CT="$LITE/target-gnu"
     CARGO_TARGET_DIR="$CT" cargo build --release --offline -p starx-compositor -p starx-shell \
         --manifest-path "$REPO/Cargo.toml" > "$LITE/cargo-gnu.log" 2>&1 \

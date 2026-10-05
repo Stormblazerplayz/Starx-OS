@@ -1,0 +1,4 @@
+E:root@orbit:~#
+S:sleep 75; echo AP''A; XDG_RUNTIME_DIR=/run/user/1000 starxctl list; tail -n 6 /var/log/starx-lite/desktop.log; free -m; echo AP''B\n
+E:APB
+S:poweroff\n

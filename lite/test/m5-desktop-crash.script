@@ -1,0 +1,6 @@
+E:root@orbit:~#
+S:sleep 40; echo DC''A; pgrep -a starx-composito; pgrep -f /opt/firefox/firefox | head -1; pkill -9 -x starx-composito; sleep 20; echo DC''B\n
+E:DCB
+S:grep -h "desktop\|firefox" /var/log/starx-lite/init.log 2>/dev/null; tail -n 3 /var/log/starx-lite/desktop.log; tail -n 3 /var/log/starx-lite/firefox.log; pgrep -a starx; pgrep -fa "/opt/firefox/firefox --marionette" | cut -c1-80; XDG_RUNTIME_DIR=/run/user/1000 starxctl workspace list; echo DC''C\n
+E:DCC
+S:sleep 10; poweroff\n

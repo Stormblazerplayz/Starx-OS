@@ -1,0 +1,4 @@
+E:root@orbit:~#
+S:sleep 45; echo FI''A; pgrep -a pcmanfm; XDG_RUNTIME_DIR=/run/user/1000 starxctl list; grep -v "elements\|frames" /var/log/starx-lite/desktop.log | tail -n 15; echo FI''B\n
+E:FIB
+S:sleep 20; poweroff\n

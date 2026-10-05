@@ -1,0 +1,6 @@
+E:root@orbit:~#
+S:sleep 40; echo C3''A; for p in /proc/[0-9]*; do ls -l $p/fd 2>/dev/null | grep -q dri && echo "dri open by $(basename $p) $(cat $p/comm)"; done; pkill -9 -x starx-composito; sleep 15; echo C3''B\n
+E:C3B
+S:for p in /proc/[0-9]*; do ls -l $p/fd 2>/dev/null | grep -q dri && echo "dri open by $(basename $p) $(cat $p/comm)"; done; python3 -c "import fcntl,os,struct;f=os.open('/dev/tty1',os.O_RDONLY);b=bytearray(4);fcntl.ioctl(f,0x4B3B,b);print('KDGETMODE tty1 =',struct.unpack('i',b)[0])"; dmesg | grep -iE "drm|simpledrm|fb" | tail -n 12; grep -E "drm|err|fail|flip" /var/log/starx-lite/desktop.log | tail -n 12; echo C3''C\n
+E:C3C
+S:sleep 8; poweroff\n

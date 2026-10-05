@@ -109,7 +109,9 @@ else
          "keeping the ISO's binaries"
 fi
 install -m755 "$OUT/starx-init" "$TREE/usr/bin/starx-init"
-install -m755 "$REPO/scripts/starxctl.py" "$TREE/usr/bin/starxctl"
+# The repo's starxctl rather than the ISO's copy: it answers when run as root
+# against orbit's desktop (see the reply-socket note in it).
+[ -f "$REPO/scripts/starxctl.py" ] && install -m755 "$REPO/scripts/starxctl.py" "$TREE/usr/bin/starxctl"
 ln -sfn ../bin/starx-init "$TREE/usr/sbin/init"
 for n in poweroff reboot halt shutdown; do
     rm -f "$TREE/usr/sbin/$n"

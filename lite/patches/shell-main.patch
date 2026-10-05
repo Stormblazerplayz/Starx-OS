@@ -1,0 +1,106 @@
+--- a/crates/starx-shell/src/main.rs
++++ b/crates/starx-shell/src/main.rs
+@@ -112,6 +112,17 @@
+             .and_then(|v| v.parse::<f32>().ok())
+             .filter(|v| *v >= 0.0)
+             .unwrap_or(1.0)
++    })
++}
++
++/// Whether the punch-hole island is shown: STARX_ISLAND=0/1 decides; with it
++/// unset, everywhere but Starx Lite (STARX_LITE=1). See `ensure_island`.
++fn island_wanted() -> bool {
++    static WANTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *WANTED.get_or_init(|| match std::env::var("STARX_ISLAND").as_deref() {
++        Ok("0") | Ok("off") | Ok("no") => false,
++        Ok(_) => true,
++        Err(_) => std::env::var("STARX_LITE").as_deref() != Ok("1"),
+     })
+ }
+ 
+@@ -232,6 +243,12 @@
+     /// Which workspace is on screen, as reported by the compositor.
+     /// Windows that are open but on one of the other workspaces.
+     elsewhere: std::collections::HashSet<String>,
++    /// Starx Lite names its desktops, one per bot (STARX_DESKTOPS, from the
++    /// kernel command line), and the bar shows whose desktop is on screen.
++    /// The name comes with the compositor's `workspace` report; this is the
++    /// one it last sent, or the first desktop's before it has said anything.
++    /// None when the desktops are not named, which is every non-Lite session.
++    desk_name: Option<String>,
+     /// Identifiers of the windows as last drawn, in chip order. Recorded rather
+     /// than re-derived so a click always addresses the chip that was actually
+     /// rendered — deriving it twice invites the two filters to drift.
+@@ -586,6 +603,9 @@
+         lock_user: std::env::var("USER").unwrap_or_else(|_| "starx".into()),
+         focused: String::new(),
+         elsewhere: std::collections::HashSet::new(),
++        desk_name: std::env::var("STARX_DESKTOPS")
++            .ok()
++            .and_then(|v| v.split(',').map(str::trim).find(|n| !n.is_empty()).map(str::to_string)),
+         win_ids: Vec::new(),
+         layer,
+         pointer: None,
+@@ -1312,6 +1332,15 @@
+                 self.pending_island = true;
+             } else if msg == "settings" {
+                 open_settings = true;
++            } else if let Some(rest) = msg.strip_prefix("workspace ") {
++                // `workspace <n> <mask> [<name>]`. Only the name is used here;
++                // the third field is there only when the desktops are named.
++                if let Some(name) = rest.split_whitespace().nth(2) {
++                    if self.desk_name.as_deref() != Some(name) {
++                        self.desk_name = Some(name.to_string());
++                        changed = true;
++                    }
++                }
+             } else if let Some(rest) = msg.strip_prefix("elsewhere") {
+                 // Rebuilt from each report rather than added to: this is the
+                 // whole set every time, so a window coming back has to be able
+@@ -1778,8 +1807,13 @@
+     }
+ 
+     /// Ensure the punch-hole surface exists (created once, kept for the session).
++    ///
++    /// Not on Starx Lite unless asked for (`STARX_ISLAND=1`): there the
++    /// desktop is driven by bots clicking at coordinates, and a surface in the
++    /// top-left corner that grows when the pointer passes over it sits on
++    /// exactly the spot where a browser draws its first tab.
+     fn ensure_island(&mut self, qh: &QueueHandle<Self>) {
+-        if self.island.is_some() {
++        if self.island.is_some() || !island_wanted() {
+             return;
+         }
+         let surface = self.compositor.create_surface(qh);
+@@ -2965,7 +2999,10 @@
+         // this the chip stays bright until something else forces a repaint.
+         let away: Vec<bool> = wins.iter().map(|w| w.here).collect();
+         let sig = format!(
+-            "{clock}|{date}|{}|{:?}|{:?}|{}|{:?}|{}",
++            "{clock}|{date}|{:?}|{}|{:?}|{:?}|{}|{:?}|{}",
++            // Whose desktop is on screen (Starx Lite): a switch changes the
++            // chip's text and nothing else the bar draws.
++            self.desk_name,
+             // Both loads, quantised to the pixel heights their rails
+             // are drawn at. This used to be `cpu_label()` alone, from
+             // when the bar said "CPU 4%" and nothing else about the
+@@ -3021,14 +3058,17 @@
+         }
+         self.sig = sig;
+ 
++        let desk = self.desk_name.as_deref();
+         let mut layout = Layout::compute(
+             &self.text,
+             &self.stats,
+             &clock,
+             &date,
+             &wins,
+-            self.screen.map(|(w, _)| w as f32).unwrap_or(f32::MAX),
+-        );
++            self.screen.map(|(w, _)| w as f32).unwrap_or(f32::MAX)
++                - render::desk_width(&self.text, desk),
++        )
++        .with_desktop(&self.text, desk);
+ 
+         // As wide as the output, whatever is in it.
+         //

@@ -1,0 +1,4 @@
+E:root@orbit:~#
+S:sleep 35; pkill -9 -x starx-composito; sleep 30; echo CO''A\n
+E:COA
+S:poweroff\n

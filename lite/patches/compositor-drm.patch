@@ -1,0 +1,136 @@
+--- a/crates/starx-compositor/src/drm.rs
++++ b/crates/starx-compositor/src/drm.rs
+@@ -233,7 +233,29 @@
+     /// idle screen would send another request; and the time is kept rather
+     /// than a flag so that blanking can wait for the lock and still give up.
+     idle_asked: Option<Instant>,
++
++    /// The CRTC being driven, kept so the screen can be asked what it shows.
++    crtc: crtc::Handle,
++    /// Framebuffers this compositor has seen on that CRTC after its own
++    /// flips: the swapchain, a handful at most.
++    ///
++    /// The scanout check (`check_scanout`) exists because of Starx Lite on
++    /// simpledrm. When the desktop is restarted after a crash, the kernel's
++    /// text console briefly owns the screen in between, and once in seven
++    /// test restarts the new desktop drew and flipped happily while the screen
++    /// went on showing the console: nothing on the desktop's side reported a
++    /// fault, and nothing would have put it right short of a reboot.
++    our_fbs: Vec<smithay::reexports::drm::control::framebuffer::Handle>,
++    last_scanout_check: Instant,
++    /// Whether the one full commit after startup (see `check_scanout`) has
++    /// been made.
++    settled_once: bool,
+ }
++
++/// How often the screen is asked whether it is showing this desktop.
++const SCANOUT_CHECK: Duration = Duration::from_secs(3);
++/// How long after the first flip to force one full commit.
++const SETTLE_ONCE: Duration = Duration::from_secs(2);
+ 
+ /// How long the machine sits untouched before the screen goes off.
+ ///
+@@ -484,6 +506,10 @@
+         awaiting_flip: false,
+         active: true,
+         running: true,
++        crtc,
++        our_fbs: Vec::new(),
++        last_scanout_check: Instant::now(),
++        settled_once: false,
+     };
+ 
+     // --- events -------------------------------------------------------------
+@@ -498,6 +524,7 @@
+             if let Err(e) = data.compositor.frame_submitted() {
+                 eprintln!("[starx] frame_submitted: {e}");
+             }
++            data.note_scanout();
+         }
+         DrmEvent::Error(e) => eprintln!("[starx] drm: {e}"),
+     })?;
+@@ -618,6 +645,7 @@
+             break;
+         }
+         data.tick();
++        data.check_scanout();
+         // Asked for over the control socket. Taken before the idle check so a
+         // `wake` cannot be undone in the same pass by a timeout that has not
+         // seen any input.
+@@ -881,6 +909,9 @@
+ 
+         self.compositor = compositor;
+         self.mode = mode;
++        // A new swapchain has new framebuffers, and maybe a new CRTC.
++        self.crtc = crtc;
++        self.our_fbs.clear();
+         // Whatever flip was in flight belonged to a surface that no longer
+         // exists, and its VBlank is never coming.
+         self.awaiting_flip = false;
+@@ -889,6 +920,66 @@
+         self.starx.output_resized();
+ 
+         println!("[starx] display is now {w}x{h}");
++    }
++
++    /// After one of our flips has landed: whatever the CRTC scans out now is
++    /// one of ours. Remembered, so `check_scanout` can tell ours from not.
++    fn note_scanout(&mut self) {
++        let Some(fb) = self.drm.get_crtc(self.crtc).ok().and_then(|c| c.framebuffer()) else {
++            return;
++        };
++        if !self.our_fbs.contains(&fb) {
++            self.our_fbs.push(fb);
++            if self.our_fbs.len() > 8 {
++                self.our_fbs.remove(0);
++            }
++        }
++    }
++
++    /// Make sure the screen is showing this desktop, and put it back if not.
++    ///
++    /// Two parts, both cheap. Once, two seconds after the first flip, the
++    /// next frame is committed in full: a desktop that has just (re)started
++    /// may have taken the screen over from the kernel's text console mid-way,
++    /// and a commit that only carries what changed would leave the rest of the
++    /// console showing. And every few seconds the CRTC is asked which
++    /// framebuffer it is scanning out; if it is none of ours, someone else
++    /// (the console, restored by the kernel) has the screen, and a full commit
++    /// takes it back. Either way it says so, because the alternative was a
++    /// machine that looked hung while every log said it was drawing.
++    fn check_scanout(&mut self) {
++        if !self.active || self.blanked || self.awaiting_flip || self.our_fbs.is_empty() {
++            return;
++        }
++        if !self.settled_once && self.start.elapsed() >= SETTLE_ONCE {
++            self.settled_once = true;
++            self.force_full_commit("settling after startup");
++            return;
++        }
++        if self.last_scanout_check.elapsed() < SCANOUT_CHECK {
++            return;
++        }
++        self.last_scanout_check = Instant::now();
++        let shown = self.drm.get_crtc(self.crtc).ok().and_then(|c| c.framebuffer());
++        match shown {
++            Some(fb) if self.our_fbs.contains(&fb) => {}
++            other => {
++                eprintln!(
++                    "[starx] the screen is not showing this desktop (scanout {other:?}, ours {:?}); taking it back",
++                    self.our_fbs
++                );
++                self.our_fbs.clear();
++                self.force_full_commit("scanout was not ours");
++            }
++        }
++    }
++
++    fn force_full_commit(&mut self, why: &str) {
++        match self.compositor.reset_state() {
++            Ok(()) => println!("[starx] full commit: {why}"),
++            Err(e) => eprintln!("[starx] full commit ({why}) failed: {e}"),
++        }
++        self.starx.dirty = true;
+     }
+ 
+     fn tick(&mut self) {

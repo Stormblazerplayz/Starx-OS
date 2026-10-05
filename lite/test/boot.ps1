@@ -23,6 +23,7 @@ param(
     [string]$Screen = "",
     [int]$Ram = 1024,
     [int]$Timeout = 120,
+    [string[]]$Extra = @(),
     [switch]$Fresh
 )
 $ErrorActionPreference = "Stop"
@@ -42,6 +43,7 @@ if ($Data) { $a += @("--disk", (Q $Data)) }
 if ($Script) { $a += @("--script", (Q $Script)) }
 if ($Shot) { $a += @("--shot", (Q $Shot)) }
 if ($Screen) { $a += @("--screen", $Screen) }
+if ($Extra) { $a += $Extra }
 
 $p = Start-Process -FilePath "$env:USERPROFILE\.dotnet\dotnet.exe" -ArgumentList $a -WorkingDirectory $run `
     -WindowStyle Hidden -RedirectStandardOutput "$dir\out.txt" -RedirectStandardError "$dir\err.txt" -PassThru

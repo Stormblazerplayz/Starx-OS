@@ -1,0 +1,8 @@
+E:root@orbit:~#
+S:sleep 20; echo C2''A; pkill -9 -x starx-composito; sleep 8; python3 -c "import fcntl,os,struct;f=os.open('/dev/tty1',os.O_RDONLY);b=bytearray(4);fcntl.ioctl(f,0x4B3B,b);print('KDGETMODE tty1 =',struct.unpack('i',b)[0],'(0 text, 1 graphics)')"; cat /sys/class/tty/tty0/active; echo C2''B\n
+E:C2B
+S:sleep 6; XDG_RUNTIME_DIR=/run/user/1000 starxctl blank; sleep 2; XDG_RUNTIME_DIR=/run/user/1000 starxctl wake; echo C2''C\n
+E:C2C
+S:sleep 8; python3 -c "import fcntl,os,struct;f=os.open('/dev/tty1',os.O_RDONLY);b=bytearray(4);fcntl.ioctl(f,0x4B3B,b);print('KDGETMODE tty1 =',struct.unpack('i',b)[0])"; echo C2''D\n
+E:C2D
+S:sleep 6; poweroff\n

@@ -1,0 +1,206 @@
+--- a/crates/starx-compositor/src/main.rs
++++ b/crates/starx-compositor/src/main.rs
+@@ -191,8 +191,10 @@
+ switcher              whether an Alt+Tab is in progress, and where it is
+ centre                open the notification centre (Super+N)
+ island                toggle the punch-hole Dynamic Island (Super+D)
+-workspace [<n>|next|prev]  which one is on screen, or go to one
+-send <n>|next|prev    put the focused window on another workspace
++workspace [<n>|<name>|next|prev]  which one is on screen (and its
++                      name, if desktops are named), or go to one
++desktops              every workspace's name, in order
++send <n>|<name>|next|prev  put the focused window on another workspace
+ type <text>           type text, in whatever layout the keyboard has
+ screenshot <path>     write the next frame there
+ wallpaper [<n>|<name>]  which one is on, or put another one on
+@@ -292,6 +294,14 @@
+     }
+ }
+ 
++/// `target`, plus a desktop's name (case-insensitive) when the session named
++/// its desktops: `workspace Lumen` is what a bot means by "my desktop".
++fn target_named(arg: &str, current: usize) -> Option<usize> {
++    target(arg, current, workspaces()).or_else(|| {
++        desktop_names().iter().position(|n| n.eq_ignore_ascii_case(arg))
++    })
++}
++
+ fn incoming(raw: &str) -> &str {
+     if raw.starts_with("type ") { raw } else { raw.trim() }
+ }
+@@ -363,11 +373,44 @@
+ /// Fixed rather than grown and pruned on demand: with a count that moves as
+ /// windows come and go, the shortcut that reached a workspace a moment ago
+ /// reaches a different one now, and nothing on screen says it shifted.
+-const WORKSPACES: usize = 4;
+-
+-/// The last digit key that names a workspace. A range pattern needs a
+-/// constant, so this cannot be written inline.
+-const SYM_WS_LAST: u32 = SYM_1 + WORKSPACES as u32 - 1;
++///
++/// Four, unless the session names its desktops: Starx Lite runs one desktop
++/// per bot and passes their names as `STARX_DESKTOPS=Groky,Lumen,...` (from
++/// `starx.desktops=` on the kernel command line). Then there are exactly that
++/// many, one to nine, each answering to its name as well as its number. Read
++/// once at startup, so the count still never moves under a running session.
++const DEFAULT_WORKSPACES: usize = 4;
++const MAX_WORKSPACES: usize = 9;
++
++/// The desktops' names, if the session gave any. Empty means four unnamed.
++fn desktop_names() -> &'static [String] {
++    static NAMES: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
++    NAMES.get_or_init(|| {
++        std::env::var("STARX_DESKTOPS")
++            .unwrap_or_default()
++            .split(',')
++            // The socket's replies are space-separated, so a name carries no
++            // whitespace of its own.
++            .map(|n| n.split_whitespace().collect::<Vec<_>>().join("_"))
++            .filter(|n| !n.is_empty())
++            .take(MAX_WORKSPACES)
++            .collect()
++    })
++}
++
++/// How many workspaces this session has.
++fn workspaces() -> usize {
++    match desktop_names().len() {
++        0 => DEFAULT_WORKSPACES,
++        n => n,
++    }
++}
++
++/// What workspace `i` (counted from zero) is called: its bot's name, or its
++/// number when the session named none.
++fn desktop_name(i: usize) -> String {
++    desktop_names().get(i).cloned().unwrap_or_else(|| (i + 1).to_string())
++}
+ 
+ /// The window's entry in the published toplevel list, so the shell can show it.
+ struct Published {
+@@ -1066,7 +1109,7 @@
+             self.close_overview(false);
+         }
+ 
+-        if n >= WORKSPACES || n == self.current {
++        if n >= workspaces() || n == self.current {
+             return false;
+         }
+         // A drag in progress is dropped rather than carried across.
+@@ -1121,7 +1164,7 @@
+     /// work you cleared it away from, which is the opposite of what sending it
+     /// away asks for. The marks in the bar are what say where it went.
+     fn park_window(&mut self, window: &Window, n: usize) -> bool {
+-        if n >= WORKSPACES || n == self.current {
++        if n >= workspaces() || n == self.current {
+             return false;
+         }
+         let Some(at) = self.space.element_location(window) else {
+@@ -1151,7 +1194,7 @@
+ 
+     /// Which workspace a window is parked on, if it is on one at all.
+     fn workspace_of(&self, window: &Window) -> Option<usize> {
+-        (0..WORKSPACES).find(|&i| self.parked[i].iter().any(|(w, _)| w == window))
++        (0..workspaces()).find(|&i| self.parked[i].iter().any(|(w, _)| w == window))
+     }
+ 
+     /// Bring a parked window's workspace to the screen, if it is on one.
+@@ -1164,7 +1207,7 @@
+ 
+     /// One character per workspace: 1 if it holds a window, 0 if it is empty.
+     fn workspace_mask(&self) -> String {
+-        (0..WORKSPACES)
++        (0..workspaces())
+             .map(|i| {
+                 let held = if i == self.current {
+                     self.space.elements().count()
+@@ -1174,6 +1217,18 @@
+                 if held > 0 { '1' } else { '0' }
+             })
+             .collect()
++    }
++
++    /// `workspace <n> <mask>`, and then the desktop's name when the session
++    /// named its desktops. A third field rather than a new message, so a
++    /// reader that takes the first two -- the shell's -- is unchanged.
++    fn workspace_report(&self) -> String {
++        let mut s = format!("workspace {} {}", self.current + 1, self.workspace_mask());
++        if !desktop_names().is_empty() {
++            s.push(' ');
++            s.push_str(&desktop_name(self.current));
++        }
++        s
+     }
+ 
+     /// Tell the shell which workspace is on screen and which ones hold windows.
+@@ -1200,7 +1255,7 @@
+             .map(|p| p.handle.identifier())
+             .collect();
+         let msgs = [
+-            format!("workspace {} {}", self.current + 1, self.workspace_mask()),
++            self.workspace_report(),
+             format!("elsewhere {}", ids.join(" ")),
+         ];
+         if let (Some(ctl), Some(addr)) = (self.ctl.as_ref(), self.shell_addr.as_ref()) {
+@@ -1877,20 +1932,26 @@
+         }
+         // workspace -- which one is on screen, and which ones hold windows.
+         if msg == "workspace" {
+-            return format!("workspace {} {}", self.current + 1, self.workspace_mask());
+-        }
+-        // workspace <n|next|prev> -- go there.
++            return self.workspace_report();
++        }
++        // desktops -- every workspace by name, in order (numbers when the
++        // session named none).
++        if msg == "desktops" {
++            let names: Vec<String> = (0..workspaces()).map(desktop_name).collect();
++            return format!("desktops {}", names.join(" "));
++        }
++        // workspace <n|name|next|prev> -- go there.
+         if let Some(arg) = msg.strip_prefix("workspace ") {
+-            let Some(n) = target(arg.trim(), self.current, WORKSPACES) else {
+-                return format!("err workspace: {arg}; 1..{WORKSPACES}, next or prev");
++            let Some(n) = target_named(arg.trim(), self.current) else {
++                return format!("err workspace: {arg}; 1..{}, a desktop's name, next or prev", workspaces());
+             };
+             self.show_workspace(n);
+             return format!("ok workspace {}", n + 1);
+         }
+-        // send <n|next|prev> -- put the focused window on another workspace.
++        // send <n|name|next|prev> -- put the focused window on another workspace.
+         if let Some(arg) = msg.strip_prefix("send ") {
+-            let Some(n) = target(arg.trim(), self.current, WORKSPACES) else {
+-                return format!("err send: {arg}; 1..{WORKSPACES}, next or prev");
++            let Some(n) = target_named(arg.trim(), self.current) else {
++                return format!("err send: {arg}; 1..{}, a desktop's name, next or prev", workspaces());
+             };
+             let Some(window) = self.focused_window() else {
+                 return "err send: nothing is focused".into();
+@@ -4245,7 +4306,7 @@
+         layer_focus_return: None,
+         minimized: Vec::new(),
+         wallpaper: wallpaper::Style::default(),
+-        parked: vec![Vec::new(); WORKSPACES],
++        parked: vec![Vec::new(); workspaces()],
+         current: 0,
+         shot_request: None,
+         display_handle: dh.clone(),
+@@ -4434,7 +4495,7 @@
+         // held means go, because that is the one you can undo.
+         if let Some(step) = step {
+             let here = state.current as i32;
+-            let n = (here + step).rem_euclid(WORKSPACES as i32) as usize;
++            let n = (here + step).rem_euclid(workspaces() as i32) as usize;
+             state.pending.push(if modifiers.ctrl {
+                 Action::Workspace(n)
+             } else {
+@@ -4443,7 +4504,7 @@
+             return true;
+         }
+         if modifiers.ctrl {
+-            if let SYM_1..=SYM_WS_LAST = sym {
++            if (SYM_1..SYM_1 + workspaces() as u32).contains(&sym) {
+                 state.pending
+                     .push(Action::Workspace((sym - SYM_1) as usize));
+                 return true;
