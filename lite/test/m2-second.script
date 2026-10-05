@@ -1,0 +1,6 @@
+E:root@orbit:~#
+S:echo M2''A; cat /run/starx-lite/boot; cat /etc/orbit-persist-test; cat /home/orbit/m2/file; ls -la /home/orbit; echo M2''B\n
+E:M2B
+S:tail -5 /var/log/starx-lite/*.log; echo M2''C\n
+E:M2C
+S:poweroff\n

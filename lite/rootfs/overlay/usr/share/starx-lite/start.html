@@ -1,0 +1,94 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Starx Lite</title>
+<style>
+  /* Starx palette (DESIGN.md): ground #1E1F28, panel #12131C, text #ECEEF6 /
+     #A8B0C8 / #96A2B6, violet #8B5CF6, indigo #6366F1, sky #5AA5EC. No web
+     fonts, no images, no scripts from anywhere: this page must work with the
+     proxy down. */
+  :root { color-scheme: dark; }
+  html, body { height: 100%; margin: 0; }
+  body {
+    background:
+      radial-gradient(1200px 600px at 15% 10%, rgba(139, 92, 246, 0.22), transparent 60%),
+      radial-gradient(900px 500px at 90% 90%, rgba(90, 165, 236, 0.18), transparent 60%),
+      #1E1F28;
+    color: #ECEEF6;
+    font: 16px/1.5 "DejaVu Sans", "Liberation Sans", sans-serif;
+    display: flex; align-items: center; justify-content: center;
+  }
+  main {
+    width: min(640px, calc(100% - 48px));
+    background: rgba(18, 19, 28, 0.72);
+    border: 1px solid rgba(236, 238, 246, 0.08);
+    border-radius: 18px;
+    padding: 36px 40px 30px;
+    box-shadow: 0 24px 60px rgba(0, 0, 0, 0.35);
+  }
+  .mark {
+    width: 44px; height: 14px; border-radius: 7px;
+    background: linear-gradient(90deg, #8B5CF6, #6366F1 55%, #5AA5EC);
+    margin-bottom: 22px;
+  }
+  h1 { font-size: 30px; font-weight: 600; margin: 0 0 4px; letter-spacing: 0.2px; }
+  .sub { color: #A8B0C8; margin: 0 0 26px; }
+  form { display: flex; gap: 10px; margin: 0 0 22px; }
+  input[type=text] {
+    flex: 1; min-width: 0;
+    background: #12131C; color: #ECEEF6;
+    border: 1px solid rgba(236, 238, 246, 0.14); border-radius: 10px;
+    padding: 11px 14px; font: inherit; outline: none;
+  }
+  input[type=text]:focus { border-color: #8B5CF6; }
+  button {
+    background: #6366F1; color: #fff; border: 0; border-radius: 10px;
+    padding: 0 18px; font: inherit; font-weight: 600; cursor: pointer;
+  }
+  button:hover { background: #8B5CF6; }
+  ul { list-style: none; padding: 0; margin: 0; display: grid; grid-template-columns: 1fr 1fr; gap: 8px 18px; }
+  li { color: #96A2B6; font-size: 14px; }
+  li b { color: #A8B0C8; font-weight: 600; }
+  .when { margin-top: 24px; color: #96A2B6; font-size: 13px; }
+</style>
+</head>
+<body>
+<main>
+  <div class="mark"></div>
+  <h1>Starx Lite</h1>
+  <p class="sub">Orbit's computer. The browser reaches the web through the Orbit link.</p>
+  <form id="go" autocomplete="off">
+    <input id="q" type="text" name="q" placeholder="Search, or type an address" autofocus>
+    <button type="submit">Go</button>
+  </form>
+  <ul>
+    <li><b>Desktops</b> one per bot</li>
+    <li><b>Memory</b> 1 GB, with compressed swap</li>
+    <li><b>Files</b> kept on the data disk</li>
+    <li><b>Network</b> web only, via the proxy</li>
+  </ul>
+  <div class="when" id="when"></div>
+</main>
+<script>
+  // Inline and local; nothing is fetched.
+  document.getElementById("go").addEventListener("submit", function (e) {
+    e.preventDefault();
+    var q = document.getElementById("q").value.trim();
+    if (!q) return;
+    var looksLikeUrl = /^[a-z][a-z0-9+.-]*:\/\//i.test(q) || (/^[^\s]+\.[a-z]{2,}(\/|$)/i.test(q) && q.indexOf(" ") < 0);
+    location.href = looksLikeUrl
+      ? (/^[a-z][a-z0-9+.-]*:\/\//i.test(q) ? q : "https://" + q)
+      : "https://duckduckgo.com/?q=" + encodeURIComponent(q);
+  });
+  var when = document.getElementById("when");
+  function tick() {
+    var d = new Date();
+    when.textContent = d.toLocaleDateString(undefined, { weekday: "long", day: "numeric", month: "long" }) +
+      "  ·  " + d.toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit" });
+  }
+  tick(); setInterval(tick, 15000);
+</script>
+</body>
+</html>

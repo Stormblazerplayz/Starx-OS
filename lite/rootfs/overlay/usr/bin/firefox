@@ -1,0 +1,12 @@
+#!/bin/sh
+# Starx Lite's Firefox: always Orbit's own profile, always with Marionette.
+#
+# The profile has to be named, or a second launch (the start menu, a bot's
+# ui.launch) would start a second Firefox on a blank default profile -- twice
+# the memory, none of the settings. With the same profile named, a launch while
+# Firefox is already running just opens a window in the running one.
+PROFILE="${HOME:-/home/orbit}/.local/share/starx-lite/firefox"
+mkdir -p "$PROFILE"
+[ -f "$PROFILE/user.js" ] || cp -r /usr/share/starx-lite/firefox-profile/. "$PROFILE/"
+export MOZ_ENABLE_WAYLAND=1 MOZ_CRASHREPORTER_DISABLE=1
+exec /opt/firefox/firefox --marionette --profile "$PROFILE" "$@"

@@ -1,0 +1,53 @@
+# Paths deleted outright from the Lite tree (globs, relative to /).
+
+# Documentation, manuals and translations: nobody reads man pages on Orbit's
+# screen, and Firefox carries its own locale.
+usr/share/doc/*
+usr/share/man
+usr/share/info
+usr/share/lintian
+usr/share/bug
+usr/share/gtk-doc
+usr/share/locale/*
+
+# The language model and its runtime: Starx Lite loads no models.
+usr/share/starx/models
+usr/bin/starx-infer
+usr/lib/systemd/system/starx-model.service
+
+# Starx's own WebKit browser and the ISO-only tools.
+usr/bin/starx-browser
+usr/bin/starx-install
+usr/sbin/starx-firstboot
+usr/sbin/starx-user
+usr/bin/starx-audio
+
+# The ISO's kernel, initramfs and module tree.
+boot/*
+usr/lib/modules
+
+# systemd's configuration: nothing here reads it.
+etc/systemd
+usr/lib/systemd/system
+usr/lib/systemd/user
+usr/lib/systemd/system-*
+usr/lib/systemd/user-*
+usr/lib/systemd/network
+usr/lib/systemd/catalog
+usr/lib/tmpfiles.d
+usr/lib/sysusers.d
+usr/lib/binfmt.d
+usr/lib/modules-load.d
+usr/lib/environment.d
+var/lib/systemd
+
+# Caches and package lists that only the ISO's apt would read.
+var/cache/apt/*
+var/lib/apt/lists/*
+var/cache/debconf/*-old
+var/log/*
+var/lib/starx-configured
+
+# The ISO's desktop account (Starx Lite's is 'orbit', made at boot on the
+# data disk).
+home/starx

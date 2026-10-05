@@ -1,0 +1,25 @@
+# Packages removed even when something kept depends on them. Each one breaks
+# a declared dependency on purpose; prune.py lists every one it breaks.
+
+# systemd is not PID 1 on Starx Lite (starx-init is): no units, no journald,
+# no logind, no networkd/resolved. udev's own binaries come from the udev
+# package and libsystemd-shared, which stay.
+systemd systemd-sysv systemd-resolved systemd-timesyncd libpam-systemd
+libnss-systemd dbus-user-session networkd-dispatcher polkitd pkexec
+
+# Starx Lite boots its own kernel from orbitvm; no bootloader, no modules.
+linux-* grub-* grub2-common kmod busybox-static initramfs-tools*
+
+# No network card (the internet is a proxy on the Orbit link), no sound card.
+isc-dhcp-client iproute2 iputils-ping
+pipewire* wireplumber libwireplumber-* rtkit pulseaudio-utils alsa-utils
+pavucontrol libspa-0.2-modules
+
+# Desktop applications that are not part of the Lite set. (The text editor and
+# the calculator stay: the bar has launchers for both, and a bot writing a
+# note is a reasonable thing for a bot to do.)
+mpv ristretto xarchiver
+
+# Ubuntu's icon themes on top of Adwaita (26 MB). GTK falls back to Adwaita
+# and hicolor, which stay.
+humanity-icon-theme ubuntu-mono

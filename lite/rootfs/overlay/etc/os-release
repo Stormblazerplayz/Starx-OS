@@ -1,0 +1,9 @@
+NAME="Starx Lite"
+PRETTY_NAME="Starx Lite 0.1"
+ID=starx-lite
+ID_LIKE="starx ubuntu debian"
+VERSION="0.1"
+VERSION_ID="0.1"
+VARIANT="Orbit PC"
+VARIANT_ID=orbit
+HOME_URL="https://github.com/stormblazer/starx"

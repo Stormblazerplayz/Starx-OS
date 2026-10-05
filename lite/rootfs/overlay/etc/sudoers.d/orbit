@@ -1,0 +1,3 @@
+# Starx Lite: the desktop's Shut down and Restart buttons run these through
+# sudo, and nothing else. The session user is not otherwise root.
+orbit ALL=(root) NOPASSWD: /usr/sbin/poweroff, /usr/sbin/reboot, /usr/sbin/halt

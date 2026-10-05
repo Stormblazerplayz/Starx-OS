@@ -1,0 +1,4 @@
+This file marks Starx Lite's initrd. starx-init, finding it while running as
+PID 1 with starx.lite=1 on the kernel command line, knows it is stage one
+(the initramfs) rather than stage two (the real root). It is deleted before
+switch_root.

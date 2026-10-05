@@ -1,0 +1,10 @@
+E:root@orbit:~#
+S:echo M2''A; cat /run/starx-lite/boot; findmnt -no SOURCE,FSTYPE,OPTIONS / /data /home; echo M2''B\n
+E:M2B
+S:dumpe2fs -h /dev/vdb 2>/dev/null | grep -E 'volume name|Block count|Inode count|features'; df -h /data | tail -1; echo M2''C\n
+E:M2C
+S:echo persisted-$(date +%s) > /etc/orbit-persist-test; mkdir -p /home/orbit/m2 && echo home-ok > /home/orbit/m2/file; sync; cat /etc/orbit-persist-test; echo M2''D\n
+E:M2D
+S:cat /etc/os-release | head -3; uname -r; free -m; swapon --show; echo M2''E\n
+E:M2E
+S:poweroff\n

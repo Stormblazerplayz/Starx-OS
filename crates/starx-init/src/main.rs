@@ -7,12 +7,31 @@
 //!   2. Every orphaned process on the system gets re-parented to us, and we are
 //!      responsible for reaping it. Skip that and the process table fills with
 //!      zombies until nothing can fork.
+//!
+//! It plays three parts, chosen at startup:
+//!
+//!   * **Starx Lite, stage one** (`early.rs`): /init in Starx Lite's
+//!     initrd.img, when the kernel command line says `starx.lite=1`. Mounts
+//!     the system image, readies the data disk, builds the root and
+//!     switch_roots into it.
+//!   * **Starx Lite, stage two** (`lite.rs`): /sbin/init in the Starx Lite
+//!     image. PID 1 for the running machine -- services, logs, swap,
+//!     shutdown.
+//!   * **The M1 demo** (the rest of this file): mount, report memory, run a
+//!     shell. What `scripts/build.sh` boots, and unchanged.
+//!
+//! Run under the name `poweroff`, `reboot` or `halt` it asks PID 1 to do that.
 
 use std::ffi::CString;
 use std::io::{self, Write};
 use std::os::unix::process::CommandExt;
 use std::process::{Child, Command};
 use std::ptr;
+
+mod console;
+mod early;
+mod lite;
+mod sys;
 
 const BANNER: &str = r#"
  ____   _
@@ -23,6 +42,46 @@ const BANNER: &str = r#"
 "#;
 
 fn main() {
+    let argv0 = std::env::args().next().unwrap_or_default();
+    let called = argv0.rsplit('/').next().unwrap_or("").to_string();
+    let arg1 = std::env::args().nth(1).unwrap_or_default();
+    match (called.as_str(), arg1.as_str()) {
+        ("poweroff", _) | ("halt", _) | (_, "poweroff") | (_, "halt") => ask_init(libc::SIGUSR2, "power off"),
+        ("reboot", _) | (_, "reboot") => ask_init(libc::SIGTERM, "restart"),
+        _ => {}
+    }
+
+    if std::process::id() == 1 {
+        // The command line decides which part this is, and /proc has to be
+        // there to read it. Mounted here, and taken down again for the demo
+        // so its own mount table reads exactly as it always has.
+        let _ = std::fs::create_dir_all("/proc");
+        let mounted = sys::mount("proc", "/proc", "proc", libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC, None).is_ok();
+        let cmd = sys::Cmdline::read();
+        if cmd.flag("starx.lite") {
+            if std::path::Path::new("/etc/starx-lite-initrd").exists() {
+                early::run(&cmd);
+            }
+            lite::run(&cmd);
+        }
+        if mounted {
+            let _ = sys::umount("/proc", 0);
+        }
+    }
+    demo();
+}
+
+/// `poweroff` / `reboot`: PID 1 does the work, on a signal.
+fn ask_init(sig: libc::c_int, what: &str) -> ! {
+    if unsafe { libc::kill(1, sig) } != 0 {
+        eprintln!("cannot ask init to {what}: {}", io::Error::last_os_error());
+        std::process::exit(1);
+    }
+    std::process::exit(0);
+}
+
+/// The M1 demo: PID 1 in about a hundred lines.
+fn demo() -> ! {
     // Unbuffered from here on — if we crash mid-boot we want the output that
     // got us there, not an empty buffer.
     println!("{BANNER}");

@@ -1,0 +1,10 @@
+E:root@orbit:~#
+S:sleep 20; echo M4''A; cat /run/starx-lite/session; ls -la /run/user/1000/ /dev/dri /dev/input; echo M4''B\n
+E:M4B
+S:for f in /var/log/starx-lite/*.log; do echo "== $f"; tail -n 25 $f; done; echo M4''C\n
+E:M4C
+S:free -m; ps -eo pid,rss,user,comm --sort=-rss | head -15; echo M4''D\n
+E:M4D
+S:sleep 45; echo M4''E\n
+E:M4E
+S:poweroff\n

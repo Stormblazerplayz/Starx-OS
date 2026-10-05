@@ -1,0 +1,12 @@
+E:root@orbit:~#
+S:sleep 50; echo M5''A; tail -n 30 /var/log/starx-lite/firefox.log; echo M5''B\n
+E:M5B
+S:python3 -c "import socket;s=socket.create_connection(('127.0.0.1',2828),5);print('marionette says',s.recv(200))"; echo M5''C\n
+E:M5C
+S:free -m; cat /proc/meminfo | grep -E 'MemTotal|MemAvailable|SwapTotal|SwapFree|Shmem:|Slab'; ps -eo pid,rss,user,args --sort=-rss | cut -c1-150 | head -14; echo M5''D\n
+E:M5D
+S:sleep 70; echo M5''E\n
+E:M5E
+S:free -m; ps -eo pid,rss,user,comm --sort=-rss | head -8; cat /sys/block/zram0/mm_stat; echo M5''F\n
+E:M5F
+S:poweroff\n
