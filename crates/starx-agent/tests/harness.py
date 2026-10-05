@@ -18,6 +18,7 @@ import json
 import os
 import queue
 import random
+import re
 import shutil
 import socket
 import socketserver
@@ -1200,6 +1201,39 @@ def t_browser_long_and_scroll(h, ctx):
     s3 = h.ok("browser.scroll", to="top")
     check(s3["y"] == 0, s3)
     return "text %d chars paged; scroll %s -> %s -> 0" % (r["text_total"], s1["y"], s2["y"])
+
+
+@test("browser")
+def t_browser_upload_download(h, ctx):
+    payload = b"orbit upload test\n" * 500
+    h.ok("write_file", path="upload-me.txt", data_b64=base64.b64encode(payload).decode())
+    h.ok("browser.open", url=SITE + "/files.html")
+    r = h.ok("browser.read")
+    f = [x for x in r["fields"] if x["kind"] == "file"][0]
+    r = h.ok("browser.type", n=f["n"], text=os.path.join(WORK, "home", "upload-me.txt"))
+    check("upload-me.txt" in str(r.get("value")), r)
+    r = h.ok("browser.read")
+    btn = [b for b in r["buttons"] if b["text"] == "Upload it"][0]["n"]
+    h.ok("browser.click", n=btn)
+    r = h.ok("browser.read", scope="page")
+    # Firefox shows JSON in its viewer (a table), or as raw text.
+    m = re.search(r'"?len"?\s*[:|]?\s*(\d+)', r["text"])
+    check(m and "/upload" in r["text"], "upload result page: %r" % r["text"][:400])
+    j = {"len": int(m.group(1))}
+    check(j["len"] > len(payload), j)
+    # Download: lands in ~/Downloads without a question.
+    h.ok("browser.open", url=SITE + "/files.html")
+    r = h.ok("browser.read")
+    link = [l for l in r["links"] if l["text"] == "Download a page"][0]["n"]
+    h.ok("browser.click", n=link)
+    dl = os.path.join(WORK, "home", "Downloads", "saved-page.html")
+    deadline = time.time() + 15
+    while not os.path.exists(dl) and time.time() < deadline:
+        time.sleep(0.3)
+    check(os.path.exists(dl) and b"second page" in open(dl, "rb").read(), "download landed in ~/Downloads")
+    r = h.ok("list_dir", path="~/Downloads")
+    check(any(e["name"] == "saved-page.html" for e in r["entries"]), r)
+    return "uploaded %d bytes (multipart %d); download saved to ~/Downloads" % (len(payload), j["len"])
 
 
 @test("browser")
