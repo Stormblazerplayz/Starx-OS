@@ -1,0 +1,10 @@
+E:root@orbit:~#
+S:sleep 45; echo T''1; date; cat /run/starx-lite/timezone; ls -l /etc/localtime; starxctl desktops; starxctl workspace; echo T''2\n
+E:T2
+S:starxctl 'workspace Lumen'; sleep 2; starxctl workspace; echo T''3\n
+E:T3
+S:sleep 15; starxctl 'workspace 1'; starxctl list; free -m; ps -eo pid,rss,comm --sort=-rss | head -10; echo T''4\n
+E:T4
+S:for p in $(pgrep -f /opt/firefox) $(pgrep starx); do echo "pss_kb=$(awk '/^Pss:/{print $2}' /proc/$p/smaps_rollup) pid=$p $(cat /proc/$p/comm)"; done; echo T''5\n
+E:T5
+S:su orbit -s /bin/sh -c 'sudo -n /usr/sbin/poweroff'; echo T''6\n

@@ -1,0 +1,4 @@
+E:root@orbit:~#
+S:sleep 60; echo I''A; free -m; grep -E 'MemTotal|MemAvailable|AnonPages|Shmem:|Slab|PageTables' /proc/meminfo; for p in $(pgrep starx) $(pgrep -x seatd) $(pgrep dbus-daemon) $(pgrep systemd-udevd) 1; do echo "pss_kb=$(awk '/^Pss:/{print $2}' /proc/$p/smaps_rollup) anon_kb=$(awk '/^Pss_Anon:/{print $2}' /proc/$p/smaps_rollup) $(cat /proc/$p/comm)"; done; cat /proc/loadavg; echo I''B\n
+E:IB
+S:poweroff\n

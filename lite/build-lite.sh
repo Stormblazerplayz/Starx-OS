@@ -44,6 +44,7 @@ else
     [ -d "$TREE/usr/bin" ] || { echo "no tree yet -- run without --quick once" >&2; exit 1; }
     echo ">> quick: refreshing starx-init and the Starx binaries in the last tree"
     install -m755 "$OUT/starx-init" "$TREE/usr/bin/starx-init"
+    install -m755 "$REPO/scripts/starxctl.py" "$TREE/usr/bin/starxctl"
     CT="$LITE/target-gnu"
     CARGO_TARGET_DIR="$CT" cargo build --release --offline -p starx-compositor -p starx-shell \
         --manifest-path "$REPO/Cargo.toml" > "$LITE/cargo-gnu.log" 2>&1 \

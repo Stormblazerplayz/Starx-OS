@@ -1,0 +1,4 @@
+E:root@orbit:~#
+S:echo F''A; cat /run/starx-lite/boot; grep -E ' /data | / ' /proc/mounts; echo F''B\n
+E:FB
+S:poweroff\n

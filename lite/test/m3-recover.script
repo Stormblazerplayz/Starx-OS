@@ -1,0 +1,6 @@
+E:root@orbit:~#
+S:echo R''A; ls /data/system; cat /etc/orbit-persist-test; cat /home/orbit/m2/file; echo R''B\n
+E:RB
+S:sleep 25; pgrep -a firefox | cut -c1-60; pkill -9 -x firefox-bin || pkill -9 -f /opt/firefox/firefox; sleep 8; pgrep -a firefox | cut -c1-60; tail -n 4 /var/log/starx-lite/firefox.log; echo R''C\n
+E:RC
+S:reboot\n

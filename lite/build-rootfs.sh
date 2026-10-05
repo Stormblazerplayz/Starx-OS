@@ -109,6 +109,7 @@ else
          "keeping the ISO's binaries"
 fi
 install -m755 "$OUT/starx-init" "$TREE/usr/bin/starx-init"
+install -m755 "$REPO/scripts/starxctl.py" "$TREE/usr/bin/starxctl"
 ln -sfn ../bin/starx-init "$TREE/usr/sbin/init"
 for n in poweroff reboot halt shutdown; do
     rm -f "$TREE/usr/sbin/$n"

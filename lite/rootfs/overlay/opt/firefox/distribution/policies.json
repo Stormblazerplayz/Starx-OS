@@ -12,7 +12,6 @@
     "DisableSetDesktopBackground": true,
     "DisableFirefoxAccounts": true,
     "NoDefaultBookmarks": true,
-    "OverrideFirstRunPage": "",
     "OverridePostUpdatePage": "",
     "CaptivePortal": false,
     "NetworkPrediction": false,
@@ -51,7 +50,6 @@
       "ExtensionRecommendations": false,
       "FeatureRecommendations": false,
       "UrlbarInterventions": false,
-      "SkipOnboarding": true,
       "MoreFromMozilla": false,
       "FirefoxLabs": false,
       "Locked": true

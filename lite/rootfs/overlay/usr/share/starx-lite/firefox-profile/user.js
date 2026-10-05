@@ -25,10 +25,18 @@ user_pref("extensions.webextensions.remote", false);
 user_pref("layers.gpu-process.enabled", false);
 user_pref("media.rdd-process.enabled", false);
 user_pref("network.process.enabled", false);
-// Measured on Starx Lite: with these on, Firefox ran a "Utility Process"
-// (33 MB) and a fork server (28 MB) beside the one content process.
+// Measured on Starx Lite: with these on, Firefox ran a fork server (28 MB),
+// a "Utility Process" (17 MB PSS, the JavaScript validator behind opaque
+// response blocking), a separate process for file:// pages (the start page is
+// one) and a "privileged" one for about: pages, beside the content process.
+// One content process means one: everything shares it.
 user_pref("media.utility-process.enabled", false);
 user_pref("dom.ipc.forkserver.enable", false);
+user_pref("browser.opaqueResponseBlocking.javascriptValidator", false);
+user_pref("browser.tabs.remote.separateFileUriProcess", false);
+user_pref("browser.tabs.remote.separatePrivilegedContentProcess", false);
+user_pref("browser.tabs.remote.separatePrivilegedMozillaWebContentProcess", false);
+user_pref("browser.newtab.preload", false);
 // The profile backup service writes snapshots of the profile in the
 // background (and logged a PathUtils error on every start here).
 user_pref("browser.backup.enabled", false);
@@ -155,15 +163,12 @@ user_pref("pdfjs.enableAltText", false);
 user_pref("browser.translations.enable", false);
 
 // ---- no questions at startup or shutdown ----------------------------------------
+// Except one, on purpose: Firefox's first-run welcome, which carries its Terms
+// of Use, is left exactly as Firefox ships it. Agreeing to terms is Storm's to
+// do, once, on the real machine (the answer then lives in the profile on the
+// data disk); nothing here accepts, pre-answers or skips it. That is why the
+// welcome-page and first-run prefs are absent from this file.
 user_pref("browser.shell.checkDefaultBrowser", false);
-user_pref("browser.aboutwelcome.enabled", false);
-user_pref("browser.startup.homepage_override.mstone", "ignore");
-user_pref("startup.homepage_welcome_url", "");
-user_pref("startup.homepage_welcome_url.additional", "");
-user_pref("startup.homepage_override_url", "");
-user_pref("browser.startup.firstrunSkipsHomepage", true);
-user_pref("trailhead.firstrun.didSeeAboutWelcome", true);
-user_pref("datareporting.policy.firstRunURL", "");
 user_pref("toolkit.startup.max_resumed_crashes", -1);
 user_pref("browser.tabs.warnOnClose", false);
 user_pref("browser.tabs.warnOnCloseOtherTabs", false);
@@ -194,7 +199,23 @@ user_pref("widget.use-xdg-desktop-portal.open-uri", 0);
 
 // ---- remote control: Marionette, loopback only ----------------------------------
 user_pref("marionette.port", 2828);
-user_pref("remote.prefs.recommended", true);
+// NOT Marionette's "recommended preferences". Started with --marionette,
+// Firefox would otherwise apply its automation set, and in Firefox 155 that
+// set includes termsofuse.bypassNotification=true, browser.preonboarding.
+// enabled=false and a blank welcome page -- i.e. it skips the Terms of Use
+// for whoever is at the machine. Storm agrees to those himself. The few
+// automation settings worth having, none of which is about consent, are
+// set explicitly below instead.
+user_pref("remote.prefs.recommended", false);
+// Firefox's own default, written out: a Firefox that ran with the automation
+// set and was then killed can leave the bypass behind in prefs.js.
+user_pref("termsofuse.bypassNotification", false);
+// The window keeps behaving as focused while another desktop is on screen,
+// so a bot driving it through Marionette is not fighting focus.
+user_pref("focusmanager.testmode", true);
+// No "this page is slowing down Firefox" dialog in the way of a script.
+user_pref("dom.max_script_run_time", 0);
+user_pref("dom.max_chrome_script_run_time", 0);
 // Dark, like the rest of Starx.
 user_pref("layout.css.prefers-color-scheme.content-override", 0);
 user_pref("ui.systemUsesDarkTheme", 1);

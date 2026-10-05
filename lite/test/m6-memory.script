@@ -1,0 +1,14 @@
+E:root@orbit:~#
+S:echo IDLE''0; sleep 4; free -m; for p in $(pgrep starx); do echo "pss_kb=$(awk '/^Pss:/{print $2}' /proc/$p/smaps_rollup) $(cat /proc/$p/comm)"; done; echo IDLE''1\n
+E:IDLE1
+S:sleep 55; echo M6''A; starxctl desktops workspace; tail -n 8 /var/log/starx-lite/firefox.log; echo M6''B\n
+E:M6B
+S:free -m; grep -E 'MemAvailable|AnonPages|Mapped|Shmem:|Slab|KernelStack|PageTables|SwapFree' /proc/meminfo; echo M6''C\n
+E:M6C
+S:for p in $(pgrep -f /opt/firefox) $(pgrep starx) $(pgrep -x seatd) $(pgrep dbus-daemon) $(pgrep systemd-udevd) 1; do echo "pss_kb=$(awk '/^Pss:/{print $2}' /proc/$p/smaps_rollup) anon_kb=$(awk '/^Pss_Anon:/{print $2}' /proc/$p/smaps_rollup) $(cat /proc/$p/comm)"; done; echo M6''D\n
+E:M6D
+S:awk '/^[0-9a-f]+-/{name=$6} /^Pss:/{s[name]+=$2} END{for(n in s) print s[n], n}' /proc/$(pgrep starx-composito)/smaps | sort -rn | head -12; echo M6''E\n
+E:M6E
+S:sleep 30; echo M6''F\n
+E:M6F
+S:poweroff\n
