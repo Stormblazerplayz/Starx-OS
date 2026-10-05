@@ -108,6 +108,7 @@ pub fn hello(ctx: &Ctx) -> Json {
         .with("event", "hello")
         .with("agent", "starx-agent")
         .with("version", env!("CARGO_PKG_VERSION"))
+        .with("build", option_env!("STARX_AGENT_BUILD").unwrap_or("dev"))
         .with("os", os_name())
         .with("screen", Json::obj().with("w", w).with("h", h))
         .with("desktops", Json::Arr(desktops))
