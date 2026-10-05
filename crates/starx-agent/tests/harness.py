@@ -658,7 +658,13 @@ def t_files_errors(h, ctx):
     check(not r["ok"], r)
     r = h.request("list_dir", path="/no/such/dir")
     check(not r["ok"], r)
-    return "errors are plain"
+    os.mkfifo(os.path.join(WORK, "home", "a-pipe"))
+    t = time.time()
+    r = h.request("read_file", path="a-pipe", timeout=10)
+    check(not r["ok"] and "not a regular file" in r["error"] and time.time() - t < 2, r)
+    r = h.request("write_file", path="a-pipe", data_b64="eA==", timeout=10)
+    check(not r["ok"] and "not a regular file" in r["error"], r)
+    return "errors are plain; a pipe is refused instead of hanging"
 
 
 @test("files")
@@ -1146,6 +1152,24 @@ def t_browser_long_and_scroll(h, ctx):
 
 
 @test("browser")
+def t_browser_heavy_page(h, ctx):
+    h.ok("browser.open", url=SITE + "/heavy.html", timeout=120)
+    t = time.time()
+    r = h.ok("browser.read", timeout=120)
+    el = time.time() - t
+    size = h.raw_msgs[-1]  # the reply as it came over the link
+    check(size <= 65536, "fits one frame: %d" % size)
+    check(r["counts"]["links"] >= 1000 and r["counts"]["buttons"] >= 800, r["counts"])
+    check("# Front page" in r["text"] and r["scope"] == "main", r["text"][:200])
+    # A number from the text that is not in the (cut) lists still works.
+    n = r["counts"]["links"] + r["counts"]["buttons"]  # one of the last elements
+    r2 = h.request("browser.scroll", n=min(n, 1500))
+    check(r2["ok"], r2)
+    return "%d links / %d buttons read in %.2fs; reply %d bytes (lists cut to fit: %d links listed)" % (
+        r["counts"]["links"], r["counts"]["buttons"], el, size, r["counts"]["listed_links"])
+
+
+@test("browser")
 def t_browser_errors(h, ctx):
     r = h.request("browser.open", url="https://nowhere.example/", timeout=90)
     check(not r["ok"] and "could not load" in r["error"], r)
@@ -1271,6 +1295,23 @@ def prepare():
         paras.append("<p>Paragraph %d: %s.</p>" % (i, " ".join(rnd.choice(words) for _ in range(30))))
     with open(os.path.join(WORK, "site", "long.html"), "w") as f:
         f.write("<!doctype html><html><head><meta charset=utf-8><title>Long Page</title></head><body><h1>Long</h1>%s</body></html>" % "".join(paras))
+    # A heavy page in the shape of a news or shop front page: nested layout,
+    # navigation, many cards with links and buttons, tables, a form.
+    cards = []
+    for i in range(400):
+        cards.append(
+            '<div class="card"><div class="inner"><h3><a href="/item/%d">Item %d title</a></h3>'
+            '<p>%s</p><div class="meta"><span>by user%d</span> <a href="/u/%d">profile</a> '
+            '<button>Like</button> <button>Share</button></div>'
+            '<table><tr><td>price</td><td>%d</td></tr><tr><td>stock</td><td>%d</td></tr></table></div></div>'
+            % (i, i, " ".join(rnd.choice(words) for _ in range(25)), i, i, i * 3, i % 7))
+    nav = "".join('<li><a href="/c/%d">Category %d</a></li>' % (i, i) for i in range(120))
+    with open(os.path.join(WORK, "site", "heavy.html"), "w") as f:
+        f.write("<!doctype html><html><head><meta charset=utf-8><title>Heavy Page</title>"
+                "<style>.card{border:1px solid #ccc;margin:4px;padding:4px}</style></head><body>"
+                "<header><nav><ul>%s</ul></nav><form><input name=q placeholder='Search everything'>"
+                "<button>Go</button></form></header><main><h1>Front page</h1>%s</main>"
+                "<footer>%s</footer></body></html>" % (nav, "".join(cards), nav))
 
 
 def main():

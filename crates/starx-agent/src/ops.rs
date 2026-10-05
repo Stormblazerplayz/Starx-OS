@@ -468,6 +468,10 @@ fn read_file(ctx: &Ctx, a: &Json) -> Result<Json, String> {
     if meta.is_dir() {
         return Err(format!("{path} is a directory (use list_dir)"));
     }
+    // A pipe or a terminal could keep this request waiting forever.
+    if !meta.is_file() {
+        return Err(format!("{path} is not a regular file (a device, pipe or socket); use exec to read it"));
+    }
     let mut f = std::fs::File::open(&path).map_err(|e| format!("{path}: {e}"))?;
     if offset > 0 {
         f.seek(SeekFrom::Start(offset)).map_err(|e| format!("{path}: seek: {e}"))?;
@@ -514,6 +518,11 @@ fn write_file(ctx: &Ctx, a: &Json) -> Result<Json, String> {
             std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
         }
     }
+    if let Ok(m) = std::fs::metadata(&path) {
+        if !m.is_file() {
+            return Err(format!("{path} exists and is not a regular file"));
+        }
+    }
     let mut o = std::fs::OpenOptions::new();
     o.create(true).mode(0o644);
     if append {
@@ -532,7 +541,13 @@ fn list_dir(ctx: &Ctx, a: &Json) -> Result<Json, String> {
     ctx.ident.enter_fs()?;
     let rd = std::fs::read_dir(&path).map_err(|e| format!("{path}: {e}"))?;
     let mut rows: Vec<(String, &'static str, u64, i64)> = Vec::new();
+    let mut more = false;
     for e in rd.flatten() {
+        // A folder with a million files must not cost a million rows.
+        if rows.len() >= 20000 {
+            more = true;
+            break;
+        }
         let name = e.file_name().to_string_lossy().into_owned();
         let (kind, size, mtime) = match e.path().symlink_metadata() {
             Ok(m) => {
@@ -567,11 +582,15 @@ fn list_dir(ctx: &Ctx, a: &Json) -> Result<Json, String> {
         entries.push(e);
     }
     let shown = entries.len();
-    Ok(Json::obj()
+    let mut r = Json::obj()
         .with("path", path)
         .with("entries", Json::Arr(entries))
         .with("total", total)
-        .with("truncated", shown < total))
+        .with("truncated", shown < total || more);
+    if more {
+        r.set("note", "more than 20000 entries; only the first 20000 found were sorted and counted");
+    }
+    Ok(r)
 }
 
 // ---------------------------------------------------------------- sysinfo

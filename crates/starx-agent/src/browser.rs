@@ -16,6 +16,9 @@ use crate::ui::Session;
 use crate::Ctx;
 
 const READ_JS: &str = include_str!("read.js");
+/// At most this many elements are numbered per read (a busy front page has
+/// 2000 or so); past it the rest of the page is still read as text.
+const MAX_ITEMS: usize = 4000;
 
 #[derive(Clone, Debug)]
 struct Elem {
@@ -910,7 +913,7 @@ fn read(b: &mut Browser, ctx: &Ctx, a: &Json) -> Result<Json, String> {
         _ => "auto",
     };
     b.follow_visible_tab()?;
-    let opts = Json::obj().with("max_items", 1500).with("scope", scope);
+    let opts = Json::obj().with("max_items", MAX_ITEMS).with("scope", scope);
     let v = match b.script(READ_JS, vec![opts.clone()], 40) {
         Ok(v) => v,
         Err(e) if e.error == "javascript error" && e.message.contains("sandbox") => {
@@ -1020,7 +1023,8 @@ fn read(b: &mut Browser, ctx: &Ctx, a: &Json) -> Result<Json, String> {
                     .with("buttons", buttons_total)
                     .with("listed_links", l.len())
                     .with("listed_fields", f.len())
-                    .with("listed_buttons", bt.len()),
+                    .with("listed_buttons", bt.len())
+                    .with("capped", items.len() >= MAX_ITEMS),
             )
             .with("scroll", v.get("scroll").cloned().unwrap_or(Json::Null))
             .with("frames", v.get("frames").cloned().unwrap_or(Json::from(0)));
