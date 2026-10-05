@@ -1237,6 +1237,22 @@ def t_browser_upload_download(h, ctx):
 
 
 @test("browser")
+def t_browser_screenshot(h, ctx):
+    h.ok("browser.open", url=SITE + "/index.html")
+    r = h.ok("browser.read")
+    n = [b for b in r["buttons"] if b["text"] == "Click me"][0]["n"]
+    r = h.ok("browser.screenshot", n=n)
+    png = base64.b64decode(r["png_b64"])
+    check(png[:8] == b"\x89PNG\r\n\x1a\n", "a PNG")
+    w, hh = struct.unpack(">II", png[16:24])
+    check(0 < w < 400 and 0 < hh < 100, "element-sized: %dx%d" % (w, hh))
+    r = h.request("browser.screenshot", full=True)
+    # A whole page is usually too big for one frame without msgpart: refused plainly or sent.
+    check(r["ok"] or "msgpart" in r["error"], r)
+    return "element shot %dx%d PNG; full page: %s" % (w, hh, "ok" if r["ok"] else r["error"][:60])
+
+
+@test("browser")
 def t_browser_heavy_page(h, ctx):
     h.ok("browser.open", url=SITE + "/heavy.html", timeout=120)
     t = time.time()

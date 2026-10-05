@@ -41,7 +41,7 @@ pub const OPS: &[&str] = &[
     "ui.desktop", "ui.desktops", "ui.windows", "ui.focus", "ui.close", "ui.launch",
     "clipboard.get", "clipboard.set",
     "browser.open", "browser.read", "browser.click", "browser.type", "browser.back", "browser.forward",
-    "browser.reload", "browser.scroll", "browser.tabs", "browser.tab", "browser.close_tab", "browser.dialog",
+    "browser.reload", "browser.scroll", "browser.tabs", "browser.tab", "browser.close_tab", "browser.dialog", "browser.screenshot",
     "power.shutdown", "power.reboot",
 ];
 

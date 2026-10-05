@@ -613,6 +613,29 @@ fn run(b: &mut Browser, ctx: &Ctx, op: &str, a: &Json) -> Result<Json, String> {
             Ok(r)
         }
         "browser.read" => read(b, ctx, a),
+        "browser.screenshot" => {
+            // The page as Firefox draws it (not the screen): the visible part,
+            // the whole page (`full`), or one element (`n`). PNG, base64.
+            b.follow_visible_tab()?;
+            let mut p = Json::obj().with("hash", false).with("full", a.bool_arg("full").unwrap_or(false));
+            if let Some(n) = a.num_arg("n") {
+                let e = b.elem(n as i64)?;
+                p.set("id", e.id.clone());
+                p.set("full", false);
+            }
+            let v = b.cmd("WebDriver:TakeScreenshot", p, 60).map_err(err)?;
+            let png = v.get("value").cloned().unwrap_or(v);
+            let png = png.as_str().ok_or("Firefox returned no picture")?.to_string();
+            if png.len() + 200 > ctx.budget() {
+                return Err(format!(
+                    "the picture is {} KB, more than one reply can carry here; ask for an element (n) or turn on split messages (msgpart)",
+                    png.len() / 1024
+                ));
+            }
+            let mut r = b.where_now();
+            r.set("png_b64", png);
+            Ok(r)
+        }
         "browser.dialog" => {
             let Some(text) = b.dialog_text() else {
                 return Err("no dialog is open".into());
