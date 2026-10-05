@@ -7,7 +7,10 @@ param([int] $Timeout = 900, [switch] $KeepCopies)
 $ErrorActionPreference = 'Stop'
 $orbit = 'C:\Users\Stormblazer\Documents\Projects\OrbitPC'
 $run = Join-Path $orbit 'run\starx-agent'
-$lite = Join-Path $run 'lite'
+# A fresh folder per run: a file of an earlier run can stay locked for a while
+# (seen: initrd.img refused writes after a run, with no process of ours left).
+$stamp = Get-Date -Format 'HHmmss'
+$lite = Join-Path $run "lite-$stamp"
 $dotnet = Join-Path $env:USERPROFILE '.dotnet\dotnet.exe'
 New-Item -ItemType Directory -Force $lite | Out-Null
 Copy-Item (Join-Path $orbit 'out\*') $run -Recurse -Force
@@ -15,7 +18,7 @@ foreach ($f in 'vmlinuz', 'initrd.img', 'starx-lite.sqfs', 'VERSION') {
     Copy-Item (Join-Path $orbit "guest\lite\$f") $lite -Force
 }
 $wsl = '/mnt/c/Users/Stormblazer/Documents/Projects'
-wsl -d Ubuntu -- bash "$wsl/Starx/crates/starx-agent/tests/vm/make-data-disk.sh" "$wsl/OrbitPC/guest/lite/bin/starx-agent" "$wsl/OrbitPC/run/starx-agent/lite/data.img" 512M | Out-Host
+wsl -d Ubuntu -- bash "$wsl/Starx/crates/starx-agent/tests/vm/make-data-disk.sh" "$wsl/OrbitPC/guest/lite/bin/starx-agent" "$wsl/OrbitPC/run/starx-agent/lite-$stamp/data.img" 512M | Out-Host
 
 $name = 'agentlite'
 # starx.offline=1: the agent's proxy opens loopback destinations only, so
@@ -97,4 +100,9 @@ $null = $p.WaitForExit(90000)
 if (-not $p.HasExited) { Stop-Process -Id $p.Id -Force; "orbitvm did not exit in 90 s; stopped" }
 "orbitvm exit code: $($p.ExitCode)  (0 = clean power-off through starx-init)"
 Get-Content $out | Select-String -Pattern 'starx-agent|powering|off after' | Select-Object -Last 12 | ForEach-Object { $_.Line }
-if (-not $KeepCopies) { Remove-Item (Join-Path $lite 'starx-lite.sqfs'), (Join-Path $lite 'data.img') -ErrorAction SilentlyContinue }
+if (-not $KeepCopies) {
+    # Only this run's own copies, in this run's own folder. Through WSL: from
+    # PowerShell these files were seen refusing deletion for a while after a run.
+    Start-Sleep -Seconds 2
+    wsl -d Ubuntu -- rm -f "$wsl/OrbitPC/run/starx-agent/lite-$stamp/starx-lite.sqfs" "$wsl/OrbitPC/run/starx-agent/lite-$stamp/data.img"
+}
