@@ -375,8 +375,15 @@ class FakeCompositor:
                     pass
 
     NAMES = ["Ace", "Nova", "Pebble", "Lumen"]
+    clipboard_verbs = False   # the verbs proposed to guest-image (not in Starx yet)
+    clip = ""
 
     def handle(self, v):
+        if self.clipboard_verbs and v == "clipboard":
+            return "clipboard\n" + self.clip
+        if self.clipboard_verbs and v.startswith("clipboard set "):
+            self.clip = v[len("clipboard set "):]
+            return "ok"
         if v == "desktops":
             return "desktops " + " ".join(self.NAMES)
         if v.startswith("workspace ") and v.split(" ", 1)[1] in self.NAMES:
@@ -783,12 +790,21 @@ def t_ui_launch_program(h, ctx):
 
 @test("ui")
 def t_clipboard(h, ctx):
+    fc = ctx["comp"]
+    # Today's compositor: no clipboard verbs, so wl-clipboard is used.
     r = h.request("clipboard.get")
-    have = shutil.which("wl-paste")
-    if not have:
+    if not shutil.which("wl-paste"):
         check(not r["ok"] and "wl-paste" in r["error"], r)
-        return "no wl-clipboard here: clear error (%s)" % r["error"]
-    return "wl-paste present: %s" % r
+    first = r.get("error")
+    # With the proposed verbs, the compositor's clipboard is used directly.
+    fc.clipboard_verbs = True
+    try:
+        h.ok("clipboard.set", text="café 日本 line1\nline2")
+        r = h.ok("clipboard.get")
+        check(r["text"] == "café 日本 line1\nline2", r)
+    finally:
+        fc.clipboard_verbs = False
+    return "fallback: %s; compositor verbs: round trip ok" % first
 
 
 # --------------------------------------------------------------------- tests: proxy

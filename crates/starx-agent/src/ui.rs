@@ -522,7 +522,27 @@ fn clipboard_cmd(s: &Session, bin: &str, args: &[&str]) -> Result<Command, Strin
     Ok(c)
 }
 
+/// The compositor's own clipboard verbs, if it has them (`clipboard` ->
+/// "clipboard\n<text>", `clipboard set <text>` -> "ok"). None: it does not,
+/// use wl-clipboard.
+fn compositor_clipboard(verb: &str) -> Option<Result<String, String>> {
+    match ctl(verb, verb == "clipboard") {
+        Ok(r) => Some(Ok(r)),
+        Err(e) if e.contains("unknown verb") => None,
+        Err(e) if e.contains("not running") => Some(Err(e)),
+        Err(e) if e.contains("locked") => Some(Err(e)),
+        Err(_) => None,
+    }
+}
+
 fn clipboard_get() -> Result<Json, String> {
+    if let Some(r) = compositor_clipboard("clipboard") {
+        let r = r?;
+        if let Some(rest) = r.strip_prefix("clipboard") {
+            let text = rest.strip_prefix('\n').unwrap_or(rest.trim_start());
+            return Ok(Json::obj().with("text", text).with("truncated", false));
+        }
+    }
     let s = session().ok_or_else(no_desktop)?;
     let bin = clip_tool("wl-paste")?;
     let mut c = clipboard_cmd(&s, &bin, &["--no-newline"])?;
@@ -546,6 +566,13 @@ fn clipboard_get() -> Result<Json, String> {
 
 fn clipboard_set(a: &Json) -> Result<Json, String> {
     let text = a.str_arg("text").ok_or("clipboard.set needs \"text\"")?;
+    // The control socket takes datagrams of up to 4 KiB.
+    if text.len() < 3500 {
+        if let Some(r) = compositor_clipboard(&format!("clipboard set {text}")) {
+            r?;
+            return Ok(Json::obj().with("text", text));
+        }
+    }
     let s = session().ok_or_else(no_desktop)?;
     let bin = clip_tool("wl-copy")?;
     let mut c = clipboard_cmd(&s, &bin, &[])?;
