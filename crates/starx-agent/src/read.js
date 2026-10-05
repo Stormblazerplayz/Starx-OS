@@ -48,7 +48,7 @@ function out(s) {
 }
 
 function clean(s) {
-  return (s || "").replace(/\s+/g, " ").trim();
+  return (s || "").replace(/[-​-‍⁠﻿­]/g, "").replace(/\s+/g, " ").trim();
 }
 
 function short(s, n) {
@@ -180,7 +180,8 @@ function walk(node, depth) {
   if (nt === 3) {
     const p = node.parentElement;
     if (p && p.__starxHidden) return;
-    const t = node.data;
+    // Icon-font glyphs (private-use characters) mean nothing as text.
+    const t = node.data && node.data.replace(/[-]/g, "");
     if (!t) return;
     if (preDepth > 0) out(t.replace(/\r/g, "").replace(/\n/g, PRE_NL).replace(/[ \t]/g, PRE_SP));
     else if (/\S/.test(t)) out(t.replace(/\s+/g, " "));
@@ -285,7 +286,8 @@ function findMain() {
 
 function finish(parts) {
   let s = parts.join("");
-  s = s.replace(/[ \t ​]+/g, " ");
+  s = s.replace(/[​-‍⁠﻿­]/g, "");
+  s = s.replace(/[ \t ]+/g, " ");
   // Any run of plain line breaks is one newline; any run that holds a
   // paragraph break is one blank line.
   s = s.replace(/[ \n]*\n[ \n]*/g, "\n");

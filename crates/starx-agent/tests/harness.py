@@ -997,7 +997,8 @@ def t_browser_open_read(h, ctx):
         json.dump(r, f, indent=1, ensure_ascii=False)
     for want in ("# Welcome to the test site\n\n", "## Things to do", "- First item\n- Second item with bold words",
                  "| Name | Score\n| Groky | 42", "Shadow text inside a component", "\u65e5\u672c\u8a9e", "More details",
-                 "Icon to page two", 'def hello():\n    return "pre kept"'):
+                 "Icon to page two", 'def hello():\n    return "pre kept"',
+                 "Icon font: Settings and softhyphen and zerowidth."):
         check(want in txt, "text has %r:\n%s" % (want, txt))
     for bad in ("HIDDEN-", "SCRIPT-TEXT", "Footer text"):
         check(bad not in txt, "text must not have %r" % bad)
