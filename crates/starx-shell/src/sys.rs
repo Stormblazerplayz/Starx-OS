@@ -29,11 +29,155 @@ fn read_cpu() -> Option<CpuSample> {
     Some(CpuSample { busy: total.saturating_sub(idle), total })
 }
 
+/// How the machine is connected, as far as the kernel will say without asking
+/// a daemon.
+///
+/// Read from `/sys/class/net` and `/proc/net/wireless`, so it needs no
+/// NetworkManager, no D-Bus and no process per poll. The bar had nothing about
+/// the network on it at all, which on a machine whose whole point is that it
+/// installs real software is the one reading you most want at a glance.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum Link {
+    /// Nothing is up. Not "no cable" and not "no signal": those are different
+    /// facts and the bar does not know which, so it says the one it does know.
+    #[default]
+    Offline,
+    Wired,
+    /// Wireless, with signal in bars from 0 to 3.
+    ///
+    /// `None` when an interface is associated but `/proc/net/wireless` will
+    /// not say how well -- which happens on some drivers and on every
+    /// `mac80211_hwsim` radio. Drawn as connected with the strength unstated,
+    /// because inventing three bars is exactly the thing this file will not
+    /// do.
+    Wireless { bars: Option<u8> },
+}
+
+/// The bars a link quality is worth.
+///
+/// `/proc/net/wireless` reports quality out of a driver-defined maximum which
+/// is 70 on every mac80211 driver. Kept as a function so the arithmetic can be
+/// checked without a radio.
+pub fn bars_for(quality: f32, max: f32) -> u8 {
+    if max <= 0.0 {
+        return 0;
+    }
+    let f = (quality / max).clamp(0.0, 1.0);
+    // Ceiling above zero: a link that is up and weak is one bar, never none.
+    // Zero bars is reserved for a quality genuinely reported as zero, which
+    // reads as "associated and going nowhere" -- a real state, and a different
+    // one from "faint".
+    if f <= 0.0 {
+        0
+    } else {
+        ((f * 3.0).ceil() as u8).clamp(1, 3)
+    }
+}
+
+/// The interfaces the kernel has, filtered to ones that are real hardware.
+///
+/// `lo` is skipped, and so is every bridge, veth and tunnel: they have no
+/// `device` symlink, because they are not devices. Without that filter a
+/// machine running containers reports itself online through `docker0` while
+/// its actual network is unplugged.
+fn links() -> Vec<Link> {
+    let mut out = Vec::new();
+    let Ok(dir) = std::fs::read_dir("/sys/class/net") else {
+        return out;
+    };
+    let quality = wireless_quality();
+    for e in dir.flatten() {
+        let path = e.path();
+        let name = e.file_name().to_string_lossy().to_string();
+        if name == "lo" || !path.join("device").exists() {
+            continue;
+        }
+        let up = std::fs::read_to_string(path.join("operstate"))
+            .map(|s| s.trim() == "up")
+            .unwrap_or(false);
+        if !up {
+            continue;
+        }
+        if path.join("wireless").exists() || path.join("phy80211").exists() {
+            out.push(Link::Wireless {
+                bars: quality.iter().find(|(n, _)| *n == name).map(|(_, q)| *q),
+            });
+        } else {
+            out.push(Link::Wired);
+        }
+    }
+    out
+}
+
+/// Signal per wireless interface, in bars.
+fn wireless_quality() -> Vec<(String, u8)> {
+    let Ok(text) = std::fs::read_to_string("/proc/net/wireless") else {
+        return Vec::new();
+    };
+    text.lines()
+        .filter_map(|l| {
+            // "  wlan0: 0000   70.  -40.  -256 ..." -- the name, then status,
+            // then quality. The trailing dots mean "updated", and parse() will
+            // not have them.
+            let (name, rest) = l.split_once(':')?;
+            let q: f32 = rest.split_whitespace().nth(1)?.trim_end_matches('.').parse().ok()?;
+            Some((name.trim().to_string(), bars_for(q, 70.0)))
+        })
+        .collect()
+}
+
+/// What to show when there is more than one.
+///
+/// Wired wins over wireless: when both are up, the cable is the connection in
+/// use, and a bar showing three wifi bars beside a plugged-in machine is
+/// telling you about a radio you are not using.
+pub fn strongest(links: &[Link]) -> Link {
+    if links.contains(&Link::Wired) {
+        return Link::Wired;
+    }
+    links
+        .iter()
+        .filter(|l| matches!(l, Link::Wireless { .. }))
+        .copied()
+        // The best of them, with an unknown strength counting as better than a
+        // measured weak one: it is associated, and the alternative is telling
+        // somebody they have one bar when nothing measured one bar.
+        .max_by_key(|l| match l {
+            Link::Wireless { bars: None } => 4,
+            Link::Wireless { bars: Some(b) } => *b,
+            _ => 0,
+        })
+        .unwrap_or(Link::Offline)
+}
+
 pub struct Stats {
     pub cpu_pct: f32,
     pub mem_used_gb: f32,
     pub mem_total_gb: f32,
+    /// Loudness as a percentage, and whether it is muted.
+    ///
+    /// None when there is no sound server to ask — the bar then shows no volume
+    /// at all, which is the honest answer on a machine with no audio, and what
+    /// a development session outside the image sees.
+    pub volume: Option<u8>,
+    pub muted: bool,
+    /// How the machine is connected. Read from /sys every refresh.
+    pub link: Link,
     prev: CpuSample,
+    /// Volume is read by asking WirePlumber, which means a process per poll.
+    /// Once a second is fine for a number that only a person changes; the CPU
+    /// figure next to it is read from /proc and can be cheap.
+    last_volume: Option<std::time::Instant>,
+    /// What the last read found: `None` before there has been one, `Some(None)`
+    /// when there is no sound server, and the figures when there is.
+    ///
+    /// Read on a thread of its own and left here, because waiting for a child
+    /// process on the thread that paints is a frame skipped every second -- the
+    /// clock's own tick, in every animation the shell has ever run. The shell
+    /// asks for the volume from inside `draw`, and `wpctl` takes as long as
+    /// WirePlumber takes to answer, which on a busy machine is not short.
+    volume_slot: std::sync::Arc<std::sync::Mutex<Option<Option<(u8, bool)>>>>,
+    volume_busy: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl Stats {
@@ -42,7 +186,13 @@ impl Stats {
             cpu_pct: 0.0,
             mem_used_gb: 0.0,
             mem_total_gb: 0.0,
+            volume: None,
+            muted: false,
+            link: Link::Offline,
             prev: read_cpu().unwrap_or_default(),
+            last_volume: None,
+            volume_slot: Default::default(),
+            volume_busy: Default::default(),
         }
     }
 
@@ -73,25 +223,168 @@ impl Stats {
                 self.mem_used_gb = (total - avail).max(0.0);
             }
         }
+
+        // Two small reads of /sys and one of /proc. Unlike volume this needs
+        // no process, so it can be done at the same rate as the load figure
+        // rather than on a timer of its own.
+        self.link = strongest(&links());
     }
 
-    pub fn cpu_label(&self) -> String {
+    /// Load as a fraction, for a meter rather than a sentence.
+    pub fn cpu_frac(&self) -> f32 {
+        (self.cpu_pct / 100.0).clamp(0.0, 1.0)
+    }
+
+    /// Memory in use as a fraction of what there is.
+    ///
+    /// The bar used to say "RAM 2.5G", which is a number you cannot act on
+    /// without knowing the second one. A fraction is the thing being asked
+    /// about; the gigabytes stay beside it for when the fraction is not
+    /// enough.
+    pub fn mem_frac(&self) -> f32 {
+        if self.mem_total_gb > 0.0 {
+            (self.mem_used_gb / self.mem_total_gb).clamp(0.0, 1.0)
+        } else {
+            0.0
+        }
+    }
+
+    /// Just the number. The meter beside it says which reading it is, so the
+    /// word in front was costing thirty pixels to repeat what a colour
+    /// already said.
+    pub fn cpu_value(&self) -> String {
         let mut s = String::new();
-        let _ = write!(s, "CPU {:.0}%", self.cpu_pct);
+        let _ = write!(s, "{:.0}%", self.cpu_pct);
         s
     }
 
-    pub fn mem_label(&self) -> String {
+    pub fn mem_value(&self) -> String {
         let mut s = String::new();
-        let _ = write!(s, "RAM {:.1}G", self.mem_used_gb);
+        let _ = write!(s, "{:.1}G", self.mem_used_gb);
         s
+    }
+
+    pub fn volume_label(&self) -> Option<String> {
+        let v = self.volume?;
+        Some(if self.muted {
+            "Muted".to_string()
+        } else {
+            format!("Vol {v}%")
+        })
+    }
+
+    /// Read the volume now, and wait for the answer.
+    ///
+    /// For the moment after a person has changed it: the label has to say what
+    /// they just did, and that is worth the few milliseconds. The once-a-second
+    /// poll must not do this -- see `refresh_volume`.
+    pub fn refresh_volume_now(&mut self) {
+        let read = read_volume();
+        match read {
+            Some((v, muted)) => {
+                self.volume = Some(v);
+                self.muted = muted;
+            }
+            None => self.volume = None,
+        }
+        // Left where the poll will find it too, so a read that was already in
+        // flight does not put the old number back a moment later.
+        if let Ok(mut g) = self.volume_slot.lock() {
+            *g = Some(read);
+        }
+        self.last_volume = Some(std::time::Instant::now());
+    }
+
+    /// Pick up the volume the last read found, and start the next read if it is
+    /// due -- at most once a second, and never waiting for it.
+    pub fn refresh_volume(&mut self) {
+        use std::sync::atomic::Ordering;
+        let found = self.volume_slot.lock().map(|g| *g).unwrap_or(None);
+        match found {
+            Some(Some((v, muted))) => {
+                self.volume = Some(v);
+                self.muted = muted;
+            }
+            Some(None) => self.volume = None,
+            None => {}
+        }
+
+        let due = self
+            .last_volume
+            .is_none_or(|t| t.elapsed() >= std::time::Duration::from_millis(900));
+        if !due || self.volume_busy.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        self.last_volume = Some(std::time::Instant::now());
+        let (slot, busy) = (self.volume_slot.clone(), self.volume_busy.clone());
+        let spawned = std::thread::Builder::new().name("volume".into()).spawn(move || {
+            let read = read_volume();
+            if let Ok(mut g) = slot.lock() {
+                *g = Some(read);
+            }
+            busy.store(false, Ordering::Release);
+        });
+        if spawned.is_err() {
+            // No thread to be had: try again next time rather than never.
+            self.volume_busy.store(false, Ordering::Release);
+        }
     }
 }
 
-/// Local time as `("HH:MM:SS", "YYYY/MM/DD")`.
+/// Ask WirePlumber what the default sink is set to.
+///
+/// `wpctl` prints "Volume: 0.65", with " [MUTED]" appended when it is muted.
+fn read_volume() -> Option<(u8, bool)> {
+    let out = std::process::Command::new("wpctl")
+        .args(["get-volume", "@DEFAULT_AUDIO_SINK@"])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let after = text.split("Volume:").nth(1)?;
+    let number = after.split_whitespace().next()?;
+    let fraction: f32 = number.parse().ok()?;
+    Some((
+        (fraction * 100.0).round().clamp(0.0, 150.0) as u8,
+        text.contains("MUTED"),
+    ))
+}
+
+/// Change the volume by a step, or toggle mute.
+///
+/// Fire and forget: the number shown comes from the next poll rather than from
+/// what was asked for, so what the bar reports is always what the sound server
+/// actually did.
+pub fn nudge_volume(delta: i32) {
+    let arg = if delta >= 0 {
+        format!("{}%+", delta)
+    } else {
+        format!("{}%-", -delta)
+    };
+    let _ = std::process::Command::new("wpctl")
+        .args(["set-volume", "-l", "1.5", "@DEFAULT_AUDIO_SINK@", &arg])
+        .status();
+}
+
+pub fn toggle_mute() {
+    let _ = std::process::Command::new("wpctl")
+        .args(["set-mute", "@DEFAULT_AUDIO_SINK@", "toggle"])
+        .status();
+}
+
+/// Local time as `("HH:MM:SS", "Wed 10 Sep")`.
 ///
 /// `localtime_r` rather than plain `SystemTime`, so the displayed time is the
 /// machine's timezone and not UTC.
+///
+/// The date was `2026/09/10`, which is the one part of it nobody reads: the
+/// year is not in question, and the number of the month is a thing you have to
+/// convert. The day of the week is what a person actually glances at a clock
+/// for once they know the time, and it costs nothing to show -- the chip is
+/// sized by the time above it, which is bold and half again as large, so the
+/// date has room to spare either way.
 pub fn clock(hour24: bool) -> (String, String) {
     let secs = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -113,8 +406,17 @@ pub fn clock(hour24: bool) -> (String, String) {
         let suffix = if tm.tm_hour < 12 { "AM" } else { "PM" };
         let _ = write!(time, "{}:{:02}:{:02} {}", h, tm.tm_min, tm.tm_sec, suffix);
     }
+    // Indexed rather than matched, and clamped rather than trusted: these come
+    // out of libc and an out-of-range value should cost a blank word, not a
+    // panic in the thing that draws the screen.
+    const DAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let day = DAYS.get(tm.tm_wday.clamp(0, 6) as usize).copied().unwrap_or("");
+    let mon = MONTHS.get(tm.tm_mon.clamp(0, 11) as usize).copied().unwrap_or("");
     let mut date = String::new();
-    let _ = write!(date, "{:04}/{:02}/{:02}", tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday);
+    let _ = write!(date, "{day} {} {mon}", tm.tm_mday);
     (time, date)
 }
 
@@ -177,6 +479,88 @@ pub fn wayland_only(cmd: &mut std::process::Command) {
         .env("MOZ_ENABLE_WAYLAND", "1");
 }
 
+/// `systemd-run`, but only once it has been watched doing the job.
+///
+/// Creating a scope in the *system* manager is a privileged operation, and the
+/// shell runs as `starx`: it goes through polkit, and polkit with no agent to
+/// ask denies it. So "the binary exists" is not the question -- the question
+/// is whether this user, on this machine, can actually make a scope. Asked by
+/// making one around `/bin/true`, once, and remembered.
+///
+/// Getting this wrong in the optimistic direction breaks every launcher in the
+/// bar: `systemd-run` would start, fail, and exit, and the program would
+/// simply never appear. Getting it wrong the other way costs an application
+/// counting against the desktop's budget, which is a slower desktop and not a
+/// broken one.
+fn escape_hatch() -> Option<&'static str> {
+    static WORKS: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    WORKS
+        .get_or_init(|| {
+            if !std::path::Path::new("/run/systemd/system").is_dir() {
+                return None;
+            }
+            let run = resolve(&["systemd-run"])?;
+            let ok = std::process::Command::new(&run)
+                .args(["--scope", "--quiet", "--collect", "--slice=app.slice", "--", "/bin/true"])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false);
+            if !ok {
+                eprintln!(
+                    "[shell] cannot put applications in their own cgroup; they \
+                     will count against the desktop's memory budget"
+                );
+                return None;
+            }
+            Some(run)
+        })
+        .as_deref()
+}
+
+/// Launch an application outside the desktop's memory budget.
+///
+/// `starx.service` is held to `MemoryHigh=150M`, and a cgroup is inherited: a
+/// browser started from the bar would land inside that budget and spend its
+/// life being reclaimed, along with the compositor sharing it. The budget is
+/// for the desktop -- the compositor, the shell, the panels -- and not for
+/// whatever the person decided to open.
+///
+/// `systemd-run --scope` puts the child in a transient scope of its own,
+/// under `app.slice`, which has no such limit. `--collect` so the scope is
+/// cleaned up when the program exits rather than lingering as a failed unit,
+/// and `--quiet` because it otherwise prints the scope name to the journal on
+/// every launch.
+///
+/// Falls back to launching in place. `systemd-run` needs a system running
+/// under systemd, and Starx also runs nested inside other desktops and under
+/// WSL, where it does not exist -- there the budget does not exist either, so
+/// there is nothing to escape.
+pub fn detach(cmd: std::process::Command) -> std::process::Command {
+    let Some(run) = escape_hatch() else { return cmd };
+
+    let mut wrapped = std::process::Command::new(run);
+    wrapped.args(["--scope", "--quiet", "--collect", "--slice=app.slice", "--"]);
+    wrapped.arg(cmd.get_program());
+    wrapped.args(cmd.get_args());
+    // The environment was assembled by the caller and is the whole reason the
+    // program will find the compositor; carry it across rather than trusting
+    // systemd-run to inherit it.
+    for (k, v) in cmd.get_envs() {
+        match v {
+            Some(v) => {
+                wrapped.env(k, v);
+            }
+            None => {
+                wrapped.env_remove(k);
+            }
+        }
+    }
+    wrapped
+}
+
 // -------------------------------------------------------------- system info
 
 /// What the Settings panel reports. Every field is read from the running
@@ -189,10 +573,14 @@ pub struct SystemInfo {
     pub mem_total_gb: f32,
     pub uptime: String,
     pub compositor: String,
-    pub ip: String,
-    pub gateway_dev: String,
-    pub dns: String,
 }
+
+// No network fields here. The Settings panel's own Network page reads the
+// link, its state, address, gateway, name servers, hardware address and
+// traffic counters from the running system, which is strictly more than these
+// three ever carried -- and it computed the address a second, different way.
+// Two answers to "what is my IP" is one more than a settings panel should
+// have.
 
 fn first_value(path: &str, key: &str) -> Option<String> {
     let text = std::fs::read_to_string(path).ok()?;
@@ -204,37 +592,7 @@ fn first_value(path: &str, key: &str) -> Option<String> {
     None
 }
 
-/// The address this machine would actually use to reach the internet.
-///
-/// A UDP socket that is connected but never written sends no packets; the
-/// kernel still picks a route and binds a local address, which is the honest
-/// answer to "what is my IP" without shelling out to ip(8).
-fn primary_ip() -> String {
-    use std::net::UdpSocket;
-    UdpSocket::bind("0.0.0.0:0")
-        .and_then(|s| {
-            s.connect("1.1.1.1:80")?;
-            s.local_addr()
-        })
-        .map(|a| a.ip().to_string())
-        .unwrap_or_else(|_| "not connected".into())
-}
 
-/// The interface carrying the default route, from the kernel's own table.
-fn default_dev() -> String {
-    let Ok(text) = std::fs::read_to_string("/proc/net/route") else {
-        return "unknown".into();
-    };
-    for line in text.lines().skip(1) {
-        let mut f = line.split_whitespace();
-        let (Some(dev), Some(dest)) = (f.next(), f.next()) else { continue };
-        // Destination 00000000 is the default route.
-        if dest == "00000000" {
-            return dev.to_string();
-        }
-    }
-    "none".into()
-}
 
 fn uptime() -> String {
     let Ok(text) = std::fs::read_to_string("/proc/uptime") else {
@@ -277,15 +635,28 @@ impl SystemInfo {
             mem_total_gb,
             uptime: uptime(),
             compositor: std::env::var("WAYLAND_DISPLAY").unwrap_or_else(|_| "none".into()),
-            ip: primary_ip(),
-            gateway_dev: default_dev(),
-            dns: first_value("/etc/resolv.conf", "nameserver")
-                .unwrap_or_else(|| "none configured".into()),
         }
     }
 }
 
 // ------------------------------------------------------------------- session
+
+/// "Good morning", "Good afternoon" or "Good evening", by the machine's own
+/// local hour. Small, and the one place the menu says something to a person
+/// rather than listing something at them.
+pub fn greeting() -> &'static str {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as libc::time_t)
+        .unwrap_or(0);
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    unsafe { libc::localtime_r(&secs, &mut tm) };
+    match tm.tm_hour {
+        5..=11 => "Good morning",
+        12..=17 => "Good afternoon",
+        _ => "Good evening",
+    }
+}
 
 /// The account this session belongs to, for the menu header.
 pub fn user_name() -> String {
@@ -373,4 +744,77 @@ pub fn recent_files(limit: usize) -> Vec<Recent> {
             ago: ago(now.duration_since(t).map(|d| d.as_secs()).unwrap_or(0)),
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{bars_for, strongest, Link};
+
+    /// A link that is up is never drawn as no signal at all, however faint.
+    ///
+    /// Zero bars and offline look nearly the same on a 30px chip, and the
+    /// difference between them is the difference between "move nearer the
+    /// router" and "the wifi is off".
+    #[test]
+    fn a_faint_link_is_one_bar_not_none() {
+        assert_eq!(bars_for(1.0, 70.0), 1);
+        assert_eq!(bars_for(0.4, 70.0), 1);
+        // And nothing measured is still nothing.
+        assert_eq!(bars_for(0.0, 70.0), 0);
+    }
+
+    /// The scale reaches its top, and cannot exceed it.
+    #[test]
+    fn full_signal_is_three_bars() {
+        assert_eq!(bars_for(70.0, 70.0), 3);
+        // Some drivers report above their own maximum.
+        assert_eq!(bars_for(94.0, 70.0), 3);
+    }
+
+    /// Every quality in range lands on a bar count that exists.
+    #[test]
+    fn the_scale_is_covered_and_rises() {
+        let mut last = 0;
+        for q in 0..=70 {
+            let b = bars_for(q as f32, 70.0);
+            assert!(b <= 3, "{q} gave {b}");
+            assert!(b >= last, "{q} went backwards: {last} then {b}");
+            last = b;
+        }
+        assert_eq!(last, 3);
+    }
+
+    /// A driver that will not say how many bars does not divide by zero.
+    #[test]
+    fn a_zero_maximum_is_not_a_signal() {
+        assert_eq!(bars_for(50.0, 0.0), 0);
+    }
+
+    /// With a cable in, the bar talks about the cable.
+    #[test]
+    fn wired_wins() {
+        let both = [Link::Wireless { bars: Some(3) }, Link::Wired];
+        assert_eq!(strongest(&both), Link::Wired);
+    }
+
+    /// Two radios, and it reports the one you would rather be on.
+    #[test]
+    fn the_better_radio_is_the_one_shown() {
+        let two = [Link::Wireless { bars: Some(1) }, Link::Wireless { bars: Some(3) }];
+        assert_eq!(strongest(&two), Link::Wireless { bars: Some(3) });
+    }
+
+    /// Associated but unmeasured beats measured and weak: it is a link that
+    /// works, and one bar would be a number nothing reported.
+    #[test]
+    fn unknown_strength_outranks_a_weak_one() {
+        let two = [Link::Wireless { bars: Some(1) }, Link::Wireless { bars: None }];
+        assert_eq!(strongest(&two), Link::Wireless { bars: None });
+    }
+
+    /// Nothing up is offline, and an empty machine does not panic.
+    #[test]
+    fn nothing_up_is_offline() {
+        assert_eq!(strongest(&[]), Link::Offline);
+    }
 }

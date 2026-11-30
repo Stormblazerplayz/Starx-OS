@@ -64,7 +64,7 @@ echo "  $(du -sh "$TREE" | cut -f1) after"
 say "Starx Lite files"
 rm -f "$TREE/usr/bin/firefox"            # was a symlink into /opt; now a wrapper
 cp -r --no-preserve=ownership "$HERE/rootfs/overlay/." "$TREE/"
-chmod 0755 "$TREE/usr/bin/firefox"
+chmod 0755 "$TREE/usr/bin/firefox" "$TREE/usr/bin/starx-browser"
 chmod 0440 "$TREE/etc/sudoers.d/orbit"
 mkdir -p "$TREE/etc/starx-lite"
 echo "$VERSION" > "$TREE/etc/starx-lite/VERSION"

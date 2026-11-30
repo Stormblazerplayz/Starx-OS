@@ -36,7 +36,7 @@ KVER=$(basename "$KERNEL" | sed 's/^vmlinuz-//')
 
 # -------------------------------------------------------------------- Starx
 say "Installing Starx"
-for b in starx-compositor starx-shell starx-init starx-browser; do
+for b in starx-compositor starx-shell starx-init starx-browser starx-infer; do
     if [ -x "$TARGET/$b" ]; then
         install -Dm755 "$TARGET/$b" "$TREE/usr/bin/$b"
         echo "  $b"
@@ -45,10 +45,60 @@ for b in starx-compositor starx-shell starx-init starx-browser; do
     fi
 done
 
+# starx-pool: what the machine's memory adds up to, and whether a model fits (`starx-pool`, `starx-pool fit MODEL.gguf`).
+# Stand-alone (std only, static musl), so it is not in the workspace's target directory: build it with
+#   bash crates/starx-pool/tests/build.sh      (puts it in $WORK/pool-target, which is ~/.cache/starx here)
+POOL="$WORK/pool-target/x86_64-unknown-linux-musl/release/starx-pool"
+if [ -x "$POOL" ]; then
+    install -Dm755 "$POOL" "$TREE/usr/bin/starx-pool"
+    echo "  starx-pool"
+else
+    echo "  (skipping starx-pool — not built: bash crates/starx-pool/tests/build.sh)"
+fi
+
+# Starx Files: the file manager in the Starx look (assets/starx-files): a theme, an icon set laid over Adwaita's, and
+# /usr/local/bin/pcmanfm, a wrapper that applies them for the file manager only. It is a wrapper because the compositor starts
+# every program with GTK_THEME=Adwaita:dark and settings.ini is ignored on this desktop; its header says the rest. Without the
+# assets the stock pcmanfm runs.
+if [ -d "$ROOT/assets/starx-files/themes" ]; then
+    rm -rf "$TREE/usr/share/starx-files"
+    mkdir -p "$TREE/usr/share/starx-files"
+    cp -r "$ROOT/assets/starx-files/themes" "$ROOT/assets/starx-files/icons" "$TREE/usr/share/starx-files/"
+    install -Dm755 "$ROOT/assets/starx-files/bin/pcmanfm" "$TREE/usr/local/bin/pcmanfm"
+    echo "  Starx Files ($(find "$TREE/usr/share/starx-files" -type f | wc -l) files + /usr/local/bin/pcmanfm)"
+else
+    echo "  (assets/starx-files not found: the file manager keeps its stock look)"
+fi
+
 # Shipped but NOT enabled: the compositor needs its DRM/KMS backend before it
 # can drive a VM's display. A unit that fails at every boot is worse than one
 # that is honestly absent. Enable later with: systemctl enable starx
 install -Dm644 "$ROOT/iso/starx.service" "$TREE/etc/systemd/system/starx.service"
+
+# The clock in the host's time zone (starx.tz= on the kernel command line, which
+# orbitvm writes). Enabled in sysinit.target below. See iso/starx-tz.
+install -Dm755 "$ROOT/iso/starx-tz" "$TREE/usr/sbin/starx-tz"
+install -Dm644 "$ROOT/iso/starx-tz.service" "$TREE/etc/systemd/system/starx-tz.service"
+
+# Installed and left disabled. The shell starts it when the assistant panel
+# opens. A boot link loads the weights for a panel most sessions never open,
+# which on tiny12.gguf is about 100 MB of a 400 MB guest.
+install -Dm644 "$ROOT/iso/starx-model.service" \
+    "$TREE/usr/lib/systemd/system/starx-model.service"
+
+# Memory budget that actually binds for the desktop session.
+# starx.service carries the same numbers, but PAMName=login moves the session
+# under user-1000.slice — out of the service cgroup. See iso/starx.service.
+install -d -m 755 "$TREE/etc/systemd/system/user-1000.slice.d"
+cat > "$TREE/etc/systemd/system/user-1000.slice.d/starx-memory.conf" <<'SLICE'
+# Written by iso/build-iso.sh. See iso/starx.service for why it is here.
+[Slice]
+MemoryAccounting=yes
+MemoryHigh=256M
+MemoryMax=400M
+MemorySwapMax=0
+SLICE
+echo "  memory budget: MemoryHigh=256M / MemoryMax=400M on user-1000.slice"
 
 # ------------------------------------------------------------------- system
 say "Configuring the system"
@@ -159,6 +209,8 @@ ln -sf /usr/lib/systemd/system/serial-getty@.service \
 
 ln -sf ../starx-firstboot.service \
     "$SYS/multi-user.target.wants/starx-firstboot.service"
+mkdir -p "$SYS/sysinit.target.wants"
+ln -sf ../starx-tz.service "$SYS/sysinit.target.wants/starx-tz.service"
 for u in systemd-networkd systemd-resolved; do
     ln -sf "/usr/lib/systemd/system/$u.service" \
         "$SYS/multi-user.target.wants/$u.service"
@@ -169,6 +221,8 @@ ln -sf /usr/lib/systemd/system/systemd-networkd.socket \
 # The desktop. It takes tty1 from the getty enabled above — that Conflicts is
 # in the unit — and hands it back if it fails to start.
 ln -sf ../starx.service "$SYS/multi-user.target.wants/starx.service"
+# Drop a boot link left by an older image. The unit stays installed.
+rm -f "$SYS/multi-user.target.wants/starx-model.service"
 
 # libseat asks logind for the GPU first and falls back to seatd. logind should
 # answer, but a compositor that cannot get a seat cannot draw anything at all,
@@ -178,6 +232,121 @@ ln -sf /usr/lib/systemd/system/seatd.service \
 
 # resolved manages this symlink; point at its stub so DNS works from boot.
 ln -sf /run/systemd/resolve/stub-resolv.conf "$TREE/etc/resolv.conf" 2>/dev/null || true
+
+# Claude Code. Not bundled: Anthropic's own binary is fetched from their
+# download host and checked against the checksum in their manifest, so the
+# image never carries a copy that could go stale. curl, git and ripgrep are in
+# PACKAGES because Claude Code uses them (git for repos, rg for search).
+#
+# It is the native linux-x64 binary and needs only glibc, so nothing else has to
+# be installed. It does need AVX2: under QEMU's default TCG CPU model it dies
+# with "Illegal instruction", and `-cpu max` (or KVM with -cpu host) fixes that.
+cat > "$TREE/usr/bin/starx-claude" <<'CLAUDE'
+#!/bin/bash
+# starx-claude: install or update Claude Code for the current user.
+#   starx-claude          install, or update to the newest release
+#   starx-claude --check  say which version is installed and which is newest
+set -eu
+BASE="https://downloads.claude.ai/claude-code-releases"
+case "$(uname -m)" in
+    x86_64|amd64)  P=linux-x64 ;;
+    aarch64|arm64) P=linux-arm64 ;;
+    *) echo "starx-claude: no Claude Code build for $(uname -m)" >&2; exit 1 ;;
+esac
+DEST="${CLAUDE_BIN_DIR:-$HOME/.local/bin}"
+
+# fetch URL          print the body
+# fetch URL OUTFILE  save it
+# curl when there is one; the image always has python3, so it works without.
+fetch() {
+    if command -v curl >/dev/null 2>&1; then
+        if [ $# -gt 1 ]; then curl -fL --progress-bar -o "$2" "$1"; else curl -fsS --max-time 30 "$1"; fi
+    else
+        python3 - "$@" <<'PY'
+import sys, urllib.request
+r = urllib.request.urlopen(sys.argv[1], timeout=60)
+if len(sys.argv) > 2:
+    with open(sys.argv[2], "wb") as f:
+        while True:
+            b = r.read(1 << 20)
+            if not b:
+                break
+            f.write(b)
+else:
+    sys.stdout.buffer.write(r.read())
+PY
+    fi
+}
+
+latest=$(fetch "$BASE/latest") \
+    || { echo "starx-claude: could not reach downloads.claude.ai (is the network up?)" >&2; exit 1; }
+case "$latest" in
+    [0-9]*.[0-9]*.[0-9]*) ;;
+    *) echo "starx-claude: unexpected answer from the download host" >&2; exit 1 ;;
+esac
+
+have=""
+[ -x "$DEST/claude" ] && have=$("$DEST/claude" --version 2>/dev/null | cut -d' ' -f1 || true)
+if [ "${1:-}" = "--check" ]; then
+    echo "installed: ${have:-none}   newest: $latest"
+    exit 0
+fi
+if [ "$have" = "$latest" ]; then
+    echo "Claude Code $latest is already installed."
+    exit 0
+fi
+
+want=$(fetch "$BASE/$latest/manifest.json" \
+    | python3 -c 'import json,sys; print(json.load(sys.stdin)["platforms"][sys.argv[1]]["checksum"])' "$P")
+case "$want" in
+    [0-9a-f]*) [ "${#want}" = 64 ] || { echo "starx-claude: bad checksum in the manifest" >&2; exit 1; } ;;
+    *) echo "starx-claude: no checksum for $P in the manifest" >&2; exit 1 ;;
+esac
+
+# Download straight into the destination directory, not /tmp: on a live image
+# both are RAM, and a second copy of a 250 MB file is 250 MB nobody has.
+mkdir -p "$DEST"
+part="$DEST/.claude.part"
+trap 'rm -f "$part"' EXIT
+echo "Downloading Claude Code $latest ($P)..."
+fetch "$BASE/$latest/$P/claude" "$part"
+got=$(sha256sum "$part" | cut -d' ' -f1)
+if [ "$got" != "$want" ]; then
+    echo "starx-claude: checksum mismatch, not installing (wanted $want, got $got)" >&2
+    exit 1
+fi
+chmod 755 "$part"
+mv -f "$part" "$DEST/claude"
+trap - EXIT
+echo
+echo "Claude Code $latest is installed at $DEST/claude"
+echo "Start it with:  claude    (then type /login)"
+case ":$PATH:" in *":$DEST:"*) ;; *) echo "(open a new shell first so $DEST is on your PATH)" ;; esac
+CLAUDE
+chmod 755 "$TREE/usr/bin/starx-claude"
+
+# ~/.local/bin on PATH for every login shell, so `claude` is found after install.
+cat > "$TREE/etc/profile.d/starx-claude.sh" <<'CLAUDE'
+case ":$PATH:" in
+    *":$HOME/.local/bin:"*) ;;
+    *) PATH="$HOME/.local/bin:$PATH" ;;
+esac
+export PATH
+CLAUDE
+
+# A menu entry: installs on first use, then runs. If the install fails the
+# window waits, because a terminal that closes at once hides the reason.
+install -d -m 755 "$TREE/usr/share/applications"
+cat > "$TREE/usr/share/applications/starx-claude.desktop" <<'CLAUDE'
+[Desktop Entry]
+Type=Application
+Name=Claude Code
+Comment=Anthropic's coding assistant, in a terminal
+Exec=foot -e bash -lc 'command -v claude >/dev/null || starx-claude || { echo; read -r -p "Press Enter to close. "; exit 1; }; exec claude'
+Icon=utilities-terminal
+Terminal=false
+Categories=Development;
+CLAUDE
 
 cat > "$TREE/etc/motd" <<'EOF'
 
@@ -190,6 +359,8 @@ cat > "$TREE/etc/motd" <<'EOF'
 
   Installs land in RAM and do not survive a reboot, which is the
   normal bargain for a live image.
+
+  Claude Code:   starx-claude     installs it,  then:  claude
 
   The desktop runs on tty1 (Alt+F1). If it did not come up, the
   reason is in:  journalctl -u starx
@@ -217,9 +388,20 @@ install -Dm755 "$ROOT/iso/initramfs-init.sh" "$INIT/init"
 
 # Only what is needed to reach the real root. Everything else for boot —
 # squashfs, loop, sr_mod, virtio — is built into Ubuntu's kernel already; these
-# two are the exceptions that ship as modules.
+# are the exceptions that ship as modules.
+#
+# The list is CORE and EXTRA in iso/initramfs-init.sh, and has to be kept equal
+# to it: the init script loads whatever of them is present and skips the rest
+# silently, so a module missing from here is not an error anywhere -- it is a
+# SATA controller (VirtualBox's default) or a USB stick that simply has no
+# disks behind it, and the boot ends at a rescue shell. The 2026-10-02 image
+# shipped only isofs and overlay, and could not boot from SATA or USB.
+# Names that are built into the kernel have no .ko and are skipped below.
 MODDIR="$TREE/lib/modules/$KVER"
-for m in isofs overlay; do
+for m in isofs overlay libahci ahci \
+         usb-common usbcore xhci-hcd xhci-pci ehci-hcd ehci-pci uhci-hcd \
+         ohci-hcd ohci-pci usb-storage uas \
+         mmc_core mmc_block sdhci sdhci-pci sdhci-acpi; do
     f=$(find "$MODDIR" -name "$m.ko*" 2>/dev/null | head -1)
     [ -n "$f" ] || continue
     case "$f" in

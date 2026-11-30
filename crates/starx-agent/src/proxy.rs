@@ -228,6 +228,7 @@ pub fn reason_for(code: u16) -> &'static str {
     match code {
         200 => "OK",
         400 => "Bad Request",
+        403 => "Forbidden",
         404 => "Not Found",
         431 => "Request Header Fields Too Large",
         501 => "Not Implemented",

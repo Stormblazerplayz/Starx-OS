@@ -1,5 +1,12 @@
 #!/usr/bin/env bash
+#
 # Fetch what starx-browser needs to build, without root.
+#
+# `crates/starx-browser` is a workspace member again and is meant to ship.
+# Prefer `scripts/setup.sh` when you can install packages with sudo; use this
+# script when WebKit headers are not installed system-wide. Fetching and
+# unpacking a library tree without root, then making pkg-config find it, is
+# the useful part written down here.
 #
 # WebKitGTK is the only part of Starx that cannot be written from scratch: a
 # browser engine is a decade of work by thousands of people. Everything around

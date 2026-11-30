@@ -1,0 +1,4 @@
+E:root@orbit:~#
+S:sleep 10; echo AL''A; (setsid /usr/bin/starx-agent >/tmp/agent.log 2>&1 &); sleep 6; pgrep -x starx-agent >/dev/null && echo agent-running; echo AL''B\n
+E:ALB
+S:poweroff\n

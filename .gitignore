@@ -9,3 +9,17 @@ screen.png
 # Written by scripts/browser-deps.sh and specific to one machine: it names an
 # absolute path under a home directory.
 .cargo/config.toml
+
+# Frames and screenshots the checks write while they run. hole-check and
+# resize-check both need somewhere on the Windows filesystem that VBoxManage
+# can also write to, which is why they land in the checkout rather than /tmp.
+/.boot-time
+/.hole-check
+/.resize-check
+/.hotplug
+
+# Built images. A single ISO is 479 MB, most of the growth since 392 MB being
+# the model the assistant talks to.
+/dist
+
+__pycache__/

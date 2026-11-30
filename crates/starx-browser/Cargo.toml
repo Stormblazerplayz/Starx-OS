@@ -15,7 +15,7 @@ glib = "0.18"
 # The engine. This is the one piece of Starx that is not written here, and it
 # could not be: a browser engine is a decade of work by thousands of people.
 # Everything around it is ours.
-webkit2gtk = "2.0"
+webkit2gtk = { version = "2.0", features = ["v2_24"] }
 
 [[bin]]
 name = "starx-browser"

@@ -111,10 +111,46 @@ struct Init {
     debug: bool,
     boot: Instant,
     sigfd: OwnedFd,
+    /// When the data disk is next trimmed (None: never).
+    next_trim: Option<Instant>,
+    trim_busy: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// Play the Starx animation while shutting down or restarting
+    /// (`starx.splash=1` and the program is in the image).
+    outro: bool,
 }
+
+/// The animation program, in the image.
+const SPLASH: &str = "/usr/bin/starx-splash";
+
+/// With the animation on, the desktop does not take the screen before the
+/// machine has been up this long (seconds), so the animation has had a moment
+/// of its own on it. Measured: without this the desktop starts about 0.6 s into
+/// a fast boot, and the animation, which starts at about 0.35 s, gets 0.3 s.
+const SPLASH_HOLD_UPTIME: f64 = 0.75;
+
+fn hold_for_splash() {
+    for _ in 0..100 {
+        let up = std::fs::read_to_string("/proc/uptime").ok().and_then(|s| s.split_whitespace().next().and_then(|v| v.parse::<f64>().ok()));
+        match up {
+            Some(u) if u < SPLASH_HOLD_UPTIME => std::thread::sleep(Duration::from_millis(10)),
+            _ => return,
+        }
+    }
+}
+
+/// First trim this long after boot (`starx.trim=<seconds>`, 0 = never), then
+/// once a day.
+const TRIM_FIRST: Duration = Duration::from_secs(300);
+const TRIM_EVERY: Duration = Duration::from_secs(24 * 3600);
 
 pub fn run(cmd: &Cmdline) -> ! {
     reopen_console();
+    // The animation owns the screen: no text on it (the serial line still gets every line).
+    if cmd.get("starx.splash") == Some("1") && std::path::Path::new(SPLASH).exists() {
+        console::screen_off();
+    }
+    // First, while descriptor 9 can only be the one stage one left us.
+    sys::hold_link_raw(false);
     let boot = Instant::now();
     let sigfd = take_signals();
     // Ctrl+Alt+Del becomes a SIGINT to us -- a clean reboot -- instead of the
@@ -141,6 +177,13 @@ pub fn run(cmd: &Cmdline) -> ! {
         debug: cmd.flag("starx.debug"),
         boot,
         sigfd,
+        next_trim: match cmd.get("starx.trim").map(|v| v.parse::<u64>()) {
+            Some(Ok(0)) => None,
+            Some(Ok(s)) => Some(boot + Duration::from_secs(s)),
+            _ => Some(boot + TRIM_FIRST),
+        },
+        trim_busy: Default::default(),
+        outro: cmd.get("starx.splash") == Some("1") && std::path::Path::new(SPLASH).exists(),
     };
     let _ = sys::mkdir_p(LOG_DIR, 0o755);
 
@@ -476,6 +519,16 @@ fn session_env(user: &User, cmd: &Cmdline) -> Vec<(String, String)> {
     if let Some(a) = cmd.get("starx.anim") {
         env.push(("STARX_ANIM".into(), a.to_string()));
     }
+    // starx.rounded=0 turns the rounded-corner shader off (software rendering pays for it on every frame)
+    if let Some(r) = cmd.get("starx.rounded") {
+        env.push(("STARX_ROUNDED".into(), r.to_string()));
+    }
+    // starx.fps=1: the compositor writes a line a second, while anything is moving, saying how
+    // many frames it drew and flipped and where the time of a frame went. For measuring; silent
+    // otherwise.
+    if let Some(f) = cmd.get("starx.fps") {
+        env.push(("STARX_FPS".into(), f.to_string()));
+    }
     env
 }
 
@@ -519,7 +572,9 @@ fn build_services(cmd: &Cmdline, user: &User) -> Vec<Service> {
     desktop.oom_score_adj = -500;
     list.push(desktop);
 
-    if std::path::Path::new("/opt/firefox/firefox").exists() && !cmd.flag("starx.nobrowser") {
+    // Firefox does not start with the machine: it starts when somebody opens it (the bar's icon, or a bot's browser.* / ui.launch via
+    // starx-agent), and the bar shows its icon glowing while it runs. starx.autobrowser=1 brings the old behaviour back.
+    if std::path::Path::new("/opt/firefox/firefox").exists() && cmd.flag("starx.autobrowser") && !cmd.flag("starx.nobrowser") {
         let profile = format!("{}/{FIREFOX_PROFILE}", user.home);
         let mut ff = Service::new(
             "firefox",
@@ -533,6 +588,11 @@ fn build_services(cmd: &Cmdline, user: &User) -> Vec<Service> {
             ("GTK_THEME".into(), "Adwaita:dark".into()),
             ("MOZ_CRASHREPORTER_DISABLE".into(), "1".into()),
             ("MOZ_CRASHREPORTER".into(), "0".into()),
+            // A release Firefox ignores services.settings.server (user.js
+            // points it at an inert data: URL) unless this is set, and keeps
+            // retrying firefox.settings.services.mozilla.com instead --
+            // measured: 110 attempts in its first 150 s on this machine.
+            ("MOZ_REMOTE_SETTINGS_DEVTOOLS".into(), "1".into()),
         ]);
         ff.cwd = user.home.clone();
         ff.wayland = true;
@@ -541,7 +601,9 @@ fn build_services(cmd: &Cmdline, user: &User) -> Vec<Service> {
         list.push(ff);
     }
 
-    if std::path::Path::new("/usr/bin/starx-agent").exists() {
+    // starx.noagent=1 leaves the Orbit link idle: for tests that must not
+    // reach anything outside the machine.
+    if std::path::Path::new("/usr/bin/starx-agent").exists() && !cmd.flag("starx.noagent") {
         let mut agent = Service::new("starx-agent", &["/usr/bin/starx-agent"]);
         agent.env = senv.clone();
         agent.env.retain(|(k, _)| !k.to_lowercase().ends_with("_proxy"));
@@ -549,6 +611,24 @@ fn build_services(cmd: &Cmdline, user: &User) -> Vec<Service> {
         agent.needs = vec!["/dev/hvc0".into()];
         agent.oom_score_adj = -900;
         list.push(agent);
+    }
+
+    // Live updates (starx.update=1): a signed bundle left in the session user's
+    // incoming folder is checked and put in place without stopping or pausing
+    // anything, at the lowest priority the machine has. Off unless asked for, and
+    // only where the image carries the program and the key that bundles must be
+    // signed with (the bots' machines have neither). See crates/starx-update.
+    if cmd.flag("starx.update") && std::path::Path::new(UPDATE).exists() && std::path::Path::new(UPDATE_KEY).exists() {
+        let incoming = format!("{}/.local/state/starx-update/incoming", user.home);
+        let mut upd = Service::new(
+            "starx-update",
+            &[UPDATE, "daemon", "--state", UPDATE_STATE, "--incoming", &incoming, "--runtime-dir", &runtime, "--pubfile", UPDATE_KEY, "--log", "/var/log/starx-update.log"],
+        );
+        upd.env = vec![("PATH".into(), "/usr/local/bin:/usr/bin:/bin".into()), ("HOME".into(), "/root".into()), ("LANG".into(), "C.UTF-8".into())];
+        // The first to go if memory runs short: an update can wait, a desktop cannot.
+        upd.oom_score_adj = 300;
+        upd.prepare = Some(prepare_update);
+        list.push(upd);
     }
 
     // A root shell on the serial line, for tests and for looking around. Off
@@ -568,6 +648,26 @@ fn build_services(cmd: &Cmdline, user: &User) -> Vec<Service> {
         list.push(sh);
     }
     list
+}
+
+/// The update service: its program, the public key bundles are checked against
+/// (in the image, where a bundle cannot replace it), and where it keeps what it
+/// needs to undo an update.
+const UPDATE: &str = "/usr/bin/starx-update";
+const UPDATE_KEY: &str = "/etc/starx/update.pub";
+const UPDATE_STATE: &str = "/var/lib/starx-update";
+
+/// Before each start: the folder bundles are left in belongs to the session
+/// user, because that is who the Orbit link and a person's own tools write as;
+/// the service, which is root, copies a bundle out before it trusts it.
+fn prepare_update(svc: &Service) {
+    let _ = sys::mkdir_p("/var/log", 0o755);
+    let _ = sys::mkdir_p(UPDATE_STATE, 0o700);
+    let Some(i) = svc.argv.iter().position(|a| a == "--incoming") else { return };
+    let Some(dir) = svc.argv.get(i + 1) else { return };
+    let Some(user) = sys::lookup_user("orbit") else { return };
+    let _ = sys::mkdir_p(dir, 0o755);
+    chown_path_under(&user.home, dir, &user);
 }
 
 /// Orbit's Firefox profile: made from the template the first time, and its
@@ -618,6 +718,9 @@ impl Init {
     }
 
     fn spawn(&mut self, i: usize) {
+        if self.outro && self.services[i].name == "desktop" {
+            hold_for_splash();
+        }
         let debug = self.debug;
         let svc = &mut self.services[i];
         if let Some(prep) = svc.prepare {
@@ -791,6 +894,16 @@ impl Init {
                 }
             }
 
+            if let Some(at) = self.next_trim {
+                if at <= now {
+                    self.next_trim = Some(now + TRIM_EVERY);
+                    start_trim(&self.trim_busy);
+                } else {
+                    let left = at - now;
+                    wake = Some(wake.map_or(left, |w| w.min(left)));
+                }
+            }
+
             // Wait for a signal, some output, or the next start that is due.
             let mut fds = vec![libc::pollfd { fd: self.sigfd.as_raw_fd(), events: libc::POLLIN, revents: 0 }];
             let mut owners = vec![usize::MAX];
@@ -911,6 +1024,36 @@ impl Init {
     /// Stop everything and turn the machine off (or restart it).
     fn shutdown(&mut self, reboot: bool) -> ! {
         say(if reboot { "restarting" } else { "powering off" });
+
+        // The animation, if this machine has it: the desktop goes first, so the
+        // screen is free for it, then the animation plays while the rest of the
+        // machine is stopped. It is waited for below, before anything is killed
+        // that is not a service, and it ends by itself after OUTRO_SECS.
+        let mut outro = None;
+        if self.outro {
+            if let Some(d) = self.services.iter_mut().find(|s| s.name == "desktop") {
+                if let Some(pid) = d.pid {
+                    unsafe {
+                        libc::kill(-pid, libc::SIGTERM);
+                        libc::kill(pid, libc::SIGTERM);
+                    }
+                    let deadline = Instant::now() + Duration::from_millis(2500);
+                    while Instant::now() < deadline {
+                        let r = unsafe { libc::waitpid(pid, std::ptr::null_mut(), libc::WNOHANG) };
+                        if r == pid || r == -1 {
+                            d.pid = None;
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
+                }
+            }
+            match Command::new(SPLASH).arg("--outro").stdin(Stdio::null()).stdout(Stdio::null()).spawn() {
+                Ok(c) => outro = Some(c),
+                Err(e) => say(&format!("shutdown animation not started: {e}")),
+            }
+        }
+
         // Services in the reverse of the order they started, each with its
         // whole process group, then a grace period.
         for s in self.services.iter().rev() {
@@ -933,6 +1076,22 @@ impl Init {
                 std::thread::sleep(Duration::from_millis(50));
             }
         }
+        // Let the animation finish before the sweep below would end it.
+        if let Some(mut c) = outro {
+            let deadline = Instant::now() + Duration::from_millis(2500);
+            loop {
+                match c.try_wait() {
+                    Ok(Some(_)) => break,
+                    Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(20)),
+                    _ => {
+                        let _ = c.kill();
+                        let _ = c.wait();
+                        break;
+                    }
+                }
+            }
+        }
+
         // Whatever is left, everywhere.
         unsafe { libc::kill(-1, libc::SIGTERM) };
         std::thread::sleep(Duration::from_millis(500));
@@ -957,6 +1116,65 @@ impl Init {
             sys::power_off(0)
         }
     }
+}
+
+/// Tell the data disk which blocks are free (FITRIM, what `fstrim` does).
+/// orbitvm turns discarded blocks into holes in the sparse disk file, so
+/// without this a file deleted inside the machine keeps its space on the
+/// host for good. On a thread: the first trim of a big disk can take a
+/// while, and PID 1 must keep reaping and restarting meanwhile.
+fn start_trim(busy: &std::sync::Arc<std::sync::atomic::AtomicBool>) {
+    use std::sync::atomic::Ordering;
+    if busy.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let flag = busy.clone();
+    let spawned = std::thread::Builder::new().name("trim".into()).spawn(move || {
+        let line = match trim("/data") {
+            // ext4 forgets what it trimmed at each mount, so the first trim
+            // after boot covers every free block, not just newly freed ones.
+            Ok(Some(bytes)) => format!("trimmed /data: {} MB of free space passed to the disk", bytes >> 20),
+            Ok(None) => "trim skipped: /data is not on the data disk (changes are in memory)".into(),
+            Err(e) => format!("trim of /data failed: {e}"),
+        };
+        log_line("trim", &line);
+        flag.store(false, Ordering::SeqCst);
+    });
+    if spawned.is_err() {
+        busy.store(false, Ordering::SeqCst);
+    }
+}
+
+/// Bytes trimmed, or None when `path` is not an ext4 filesystem.
+fn trim(path: &str) -> std::io::Result<Option<u64>> {
+    const EXT4_SUPER_MAGIC: i64 = 0xEF53;
+    // _IOWR('X', 121, struct fstrim_range)
+    const FITRIM: libc::c_ulong = 0xC018_5879;
+    #[repr(C)]
+    struct FstrimRange {
+        start: u64,
+        len: u64,
+        minlen: u64,
+    }
+    let c = sys::cstr(path);
+    let mut st: libc::statfs = unsafe { std::mem::zeroed() };
+    if unsafe { libc::statfs(c.as_ptr(), &mut st) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    if st.f_type as i64 != EXT4_SUPER_MAGIC {
+        return Ok(None);
+    }
+    let fd = unsafe { libc::open(c.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC) };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+    let mut range = FstrimRange { start: 0, len: u64::MAX, minlen: 0 };
+    if unsafe { libc::ioctl(fd.as_raw_fd(), FITRIM as _, &mut range) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // The kernel writes back how much it trimmed in `len`.
+    Ok(Some(range.len))
 }
 
 fn backoff(failures: u32) -> Duration {

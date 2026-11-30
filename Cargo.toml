@@ -2,10 +2,24 @@
 resolver = "2"
 members = [
     "crates/starx-init",
+    "crates/starx-splash",
+    "crates/starx-update",
     "crates/starx-compositor",
+    "crates/starx-wallpaper",
+    "crates/starx-motion",
     "crates/starx-shell",
+    "crates/starx-infer",
     "crates/starx-browser",
 ]
+
+# `crates/starx-browser` is a workspace member again and is meant to ship.
+#
+# It is Starx's own browser: WebKitGTK chrome around the engine (tabs, chrome,
+# and styling are ours; the engine is not). Building it needs the WebKitGTK
+# development headers (`libwebkit2gtk-4.1-dev`, plus GTK3 headers). `scripts/setup.sh`
+# installs those on a normal WSL/Debian setup; without root, `scripts/browser-deps.sh`
+# unpacks them into a user prefix and writes `.cargo/config.toml` so pkg-config
+# can find them. Setup and docs should keep that dependency visible.
 
 [workspace.package]
 version = "0.1.0"
@@ -30,5 +44,15 @@ opt-level = 3
 [profile.release.package.starx-shell]
 opt-level = 3
 
-[profile.release.package.starx-browser]
+# The wallpaper is generated pixel by pixel and then blurred, both of which are
+# plain loops over a few million bytes. At the default optimisation for a
+# dependency this showed up as a visible pause when the bar first drew.
+[profile.release.package.starx-wallpaper]
 opt-level = 3
+
+# The runtime is one long arithmetic loop. opt-level 3 is what vectorises the
+# quantised dot products, and without it this is several times slower for no
+# other reason.
+[profile.release.package.starx-infer]
+opt-level = 3
+

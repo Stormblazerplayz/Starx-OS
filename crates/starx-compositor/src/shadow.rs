@@ -11,7 +11,14 @@
 pub const PAD: i32 = 72;
 
 /// radius.window from DESIGN.md.
-const RADIUS: f32 = 18.0;
+///
+/// Public because `rounded.rs` masks window corners to the same curve, and the
+/// two must be one number rather than two that happen to agree. This shadow is
+/// drawn with the window's corner *cut out of it* -- see the `inside` term
+/// below -- so a window rounded more tightly than this leaves a crescent of
+/// shadow sitting inside its own corner, and one rounded less shows the
+/// wallpaper through where the shadow was removed.
+pub const RADIUS: f32 = 18.0;
 
 // shadow.cast: 0 24px 60px -18px / 55%
 const CAST_DY: f32 = 24.0;
@@ -104,4 +111,107 @@ pub fn generate(w: i32, h: i32, focused: bool) -> (Vec<u8>, i32, i32) {
     }
 
     (buf, tw, th)
+}
+
+// ---------------------------------------------------------------- slicing
+//
+// A shadow is the same all the way along an edge, so it does not need a texture
+// the size of the window. Drawn in nine slices from one template -- four
+// corners, four strips stretched along their length, the middle left out
+// because the window covers it -- a window of any size costs the same to shadow
+// as the smallest sliceable one, and nothing is generated when it is resized.
+
+/// How far in from the shadow's outer edge a corner slice reaches: the margin
+/// itself and a hundred pixels of the window under it, which is more than the
+/// blur and the corner radius together.
+pub const SLICE: i32 = PAD + 100;
+/// The strip, along an edge, that is stretched to fill between two corners.
+pub const MID: i32 = 8;
+/// The window the template is made for: two corners' worth of window and the
+/// strip between them.
+pub const TEMPLATE_WINDOW: i32 = 2 * (SLICE - PAD) + MID;
+/// The template's size, margin included.
+pub const TEMPLATE: i32 = TEMPLATE_WINDOW + 2 * PAD;
+
+/// Whether a window this size can have its shadow drawn from the template. A
+/// smaller one has a shadow texture of its own, which at that size is small.
+pub fn sliceable(w: i32, h: i32) -> bool {
+    w >= TEMPLATE_WINDOW && h >= TEMPLATE_WINDOW
+}
+
+/// The template, as ARGB8888: a shadow generated for the smallest window that
+/// can be drawn from it.
+pub fn template(focused: bool) -> Vec<u8> {
+    generate(TEMPLATE_WINDOW, TEMPLATE_WINDOW, focused).0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Drawing the template in slices must give the same shadow as generating one
+    /// for the window itself -- that is the whole claim. Rebuilt here exactly the
+    /// way `emit_shadow` places slices, at 1:1 scale, and compared pixel for
+    /// pixel against `generate`.
+    #[test]
+    fn nine_slices_make_the_shadow_a_window_of_that_size_would_have() {
+        for focused in [false, true] {
+            for &(w, h) in &[(TEMPLATE_WINDOW, TEMPLATE_WINDOW), (300, 240), (640, 400), (900, 600)] {
+                let exact = generate(w, h, focused);
+                let tpl = template(focused);
+                let (tw, th) = (exact.1 as usize, exact.2 as usize);
+                let t = TEMPLATE as usize;
+                let (c, m) = (SLICE as usize, MID as usize);
+                let mut built = vec![0u8; tw * th * 4];
+                // The slices, as source -> destination column and row ranges.
+                let cols = [(0usize, 0usize, c), (c, c, tw - 2 * c), (t - c, tw - c, c)];
+                let rows = [(0usize, 0usize, c), (c, c, th - 2 * c), (t - c, th - c, c)];
+                for (ri, &(sy0, dy0, dh)) in rows.iter().enumerate() {
+                    for (ci, &(sx0, dx0, dw)) in cols.iter().enumerate() {
+                        if ri == 1 && ci == 1 {
+                            continue; // the middle is the window
+                        }
+                        for dy in 0..dh {
+                            for dx in 0..dw {
+                                // A strip repeats its single row or column.
+                                let sx = if ci == 1 { sx0 + (dx % m) * 0 } else { sx0 + dx };
+                                let sy = if ri == 1 { sy0 + (dy % m) * 0 } else { sy0 + dy };
+                                let si = (sy * t + sx) * 4;
+                                let di = ((dy0 + dy) * tw + (dx0 + dx)) * 4;
+                                built[di..di + 4].copy_from_slice(&tpl[si..si + 4]);
+                            }
+                        }
+                    }
+                }
+                // Compare outside the window's own footprint, where the shadow
+                // lives (inside it is covered by the window and left blank).
+                let mut worst = 0i32;
+                for y in 0..th {
+                    for x in 0..tw {
+                        let inside = x as i32 >= PAD + 3 && x as i32 <= tw as i32 - PAD - 4
+                            && y as i32 >= PAD + 3 && y as i32 <= th as i32 - PAD - 4;
+                        // Only the part the slices cover: not the skipped middle.
+                        let in_middle = x >= c && x < tw - c && y >= c && y < th - c;
+                        if inside || in_middle {
+                            continue;
+                        }
+                        let i = (y * tw + x) * 4;
+                        for k in 0..4 {
+                            worst = worst.max((exact.0[i + k] as i32 - built[i + k] as i32).abs());
+                        }
+                    }
+                }
+                assert!(worst <= 2, "focused={focused} {w}x{h}: slices differ from the exact shadow by {worst}/255");
+            }
+        }
+    }
+
+    #[test]
+    fn only_big_enough_windows_are_sliced() {
+        assert!(sliceable(TEMPLATE_WINDOW, TEMPLATE_WINDOW));
+        assert!(!sliceable(TEMPLATE_WINDOW - 1, 600));
+        assert!(!sliceable(600, TEMPLATE_WINDOW - 1));
+        // The corner slices must not overlap in the template.
+        assert!(2 * SLICE <= TEMPLATE, "{SLICE} {TEMPLATE}");
+    }
 }

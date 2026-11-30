@@ -1,0 +1,51 @@
+#!/bin/sh
+# Files: pcmanfm in the Starx look.
+#
+# Installed as /usr/local/bin/pcmanfm. That directory is ahead of /usr/bin in PATH, so every way of opening the file manager
+# (the dock, Super+3, a folder opened by xdg-open, the agent's `ui.launch files`) comes through here, and the real program is
+# started by its full path at the end.
+#
+# Three things, and why each is a wrapper and not a setting:
+#
+# 1. THE THEME. The compositor starts every program with GTK_THEME=Adwaita:dark, because settings.ini is ignored on this desktop
+#    (measured: pcmanfm came back light with the setting present and dark with the variable set). The same is true of
+#    gtk-icon-theme-name and gtk-font-name: a settings.ini naming Humanity or a 20-point font changed nothing. So the one thing
+#    that works is the environment, and the Starx theme (themes/Starx/gtk-3.0/gtk-dark.css: the built-in dark Adwaita with the
+#    shell's colours over it) is selected the same way, for this program only.
+#
+# 2. THE ICONS. With the theme name fixed, the way to change what a folder looks like is to put a directory called icons/Adwaita
+#    EARLIER in XDG_DATA_DIRS. GTK merges the directories of a theme across the search path, so only the names that directory
+#    defines change; everything else still comes from the real Adwaita.
+#
+# 3. THE PLACES. GIO draws a folder's special icon (Documents, Downloads, Music...) only if ~/.config/user-dirs.dirs says which
+#    folder is which, and libfm lists them in the sidebar only as bookmarks. A fresh home has neither. Both are written when
+#    missing and never touched once they exist: they are the person's after that.
+#
+# If the Starx files are not installed, the real program runs exactly as before.
+
+S="${STARX_FILES_DIR:-/usr/share/starx-files}"
+REAL="${STARX_PCMANFM:-/usr/bin/pcmanfm}"
+
+if [ -f "$S/themes/Starx/gtk-3.0/gtk-dark.css" ]; then
+    export GTK_THEME=Starx:dark
+    export XDG_DATA_DIRS="$S:${XDG_DATA_DIRS:-/usr/local/share:/usr/share}"
+fi
+
+if [ -n "$HOME" ] && [ -d "$HOME" ]; then
+    cfg="${XDG_CONFIG_HOME:-$HOME/.config}"
+    if [ ! -e "$cfg/user-dirs.dirs" ]; then
+        mkdir -p "$cfg" 2>/dev/null
+        {
+            for kv in DESKTOP:Desktop DOWNLOAD:Downloads TEMPLATES:Templates PUBLICSHARE:Public DOCUMENTS:Documents MUSIC:Music PICTURES:Pictures VIDEOS:Videos; do
+                printf 'XDG_%s_DIR="$HOME/%s"\n' "${kv%%:*}" "${kv#*:}"
+            done
+        } > "$cfg/user-dirs.dirs" 2>/dev/null
+    fi
+    if [ ! -e "$HOME/.gtk-bookmarks" ]; then
+        for d in Documents Downloads Music Pictures Videos; do
+            [ -d "$HOME/$d" ] && printf 'file://%s/%s %s\n' "$HOME" "$d" "$d"
+        done > "$HOME/.gtk-bookmarks" 2>/dev/null
+    fi
+fi
+
+exec "$REAL" "$@"

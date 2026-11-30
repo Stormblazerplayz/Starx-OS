@@ -6,6 +6,15 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+# The wallpaper, as arithmetic. The shell asks it what is behind the bar so it
+# can blur that and draw glass; a Wayland client cannot read the screen under
+# itself, and should not be able to. See src/glass.rs.
+starx-wallpaper = { path = "../starx-wallpaper" }
+
+# The curves and springs every animation shares with the compositor, so a panel
+# and a window arrive with the same feel.
+starx-motion = { path = "../starx-motion" }
+
 # Wayland client side: registry, layer shell, shm, seat/pointer.
 smithay-client-toolkit = "0.21"
 wayland-client = "0.31"
@@ -23,6 +32,11 @@ fontdue = "0.9"
 png = "0.17"
 
 libc = "0.2"
+
+# The notification service speaks D-Bus. zbus is pure Rust — no libdbus, so
+# nothing new has to exist in the rootfs -- and its blocking API runs its own
+# I/O thread, which is what keeps a slow or chatty client off the draw loop.
+zbus = "5"
 
 [[bin]]
 name = "starx-shell"

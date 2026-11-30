@@ -177,6 +177,11 @@ pub fn is_loopback_target(target: &str) -> bool {
     host == "localhost" || host == "[::1]" || host.starts_with("127.")
 }
 
+/// Starx Full's proxy carries web traffic only (`--proxy-only`): the port has to be 80 or 443.
+pub fn is_web_port(target: &str) -> bool {
+    matches!(target.rsplit_once(':').map(|(_, p)| p), Some("80") | Some("443"))
+}
+
 fn bind_proxy(port: u16, say_failure: bool) -> Option<TcpListener> {
     match TcpListener::bind(("127.0.0.1", port)) {
         Ok(l) => {
@@ -538,6 +543,11 @@ impl Reactor {
                 }
                 self.reply(id, Ok(r));
             }
+            return;
+        }
+        if self.ctx.cfg.proxy_only {
+            // Starx Full: the host gives this machine the web and nothing else. Only the handshake above is answered.
+            self.reply(id, Err(format!("{op} refused: this agent runs the web proxy only")));
             return;
         }
         if self.inflight.load(Ordering::SeqCst) >= MAX_INFLIGHT {
@@ -947,6 +957,11 @@ impl Reactor {
         if self.ctx.cfg.offline && !is_loopback_target(&target) {
             self.log_destination(&target, " - refused, offline mode");
             self.respond_and_close(slot, 502, &format!("offline mode: {target} is not reached (starx.offline)"));
+            return;
+        }
+        if self.ctx.cfg.proxy_only && !is_web_port(&target) {
+            self.log_destination(&target, " - refused, proxy-only mode carries web ports only");
+            self.respond_and_close(slot, 403, &format!("proxy-only mode carries web ports (80 and 443) only: {target} is not reached"));
             return;
         }
         self.log_destination(&target, "");

@@ -1,0 +1,4 @@
+E:root@orbit:~#
+S:sleep 50; echo HO''A\n
+E:HOA
+S:poweroff\n

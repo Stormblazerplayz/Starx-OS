@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64">
+<defs>
+<linearGradient id="b" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#1fa987"/><stop offset="1" stop-color="#1a7fb3"/></linearGradient>
+<linearGradient id="f" x1="0.05" y1="0" x2="0.95" y2="1"><stop offset="0" stop-color="#52e8bb"/><stop offset="1" stop-color="#37aef2"/></linearGradient>
+<linearGradient id="g" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#fff" stop-opacity=".62"/><stop offset=".55" stop-color="#fff" stop-opacity=".10"/><stop offset="1" stop-color="#fff" stop-opacity="0"/></linearGradient>
+<radialGradient id="s" cx="0.5" cy="0.5" r="0.5"><stop offset="0" stop-color="#000" stop-opacity=".34"/><stop offset="1" stop-color="#000" stop-opacity="0"/></radialGradient>
+</defs>
+<ellipse cx="32" cy="55.6" rx="25" ry="4" fill="url(#s)"/>
+<rect x="6" y="9.5" width="23" height="14" rx="4.5" fill="url(#b)"/>
+<rect x="6" y="14" width="52" height="38" rx="5" fill="url(#b)"/>
+<rect x="4" y="19" width="56" height="33" rx="5.5" fill="url(#f)"/>
+<path d="M4 24.5a5.5 5.5 0 0 1 5.5-5.5h45A5.5 5.5 0 0 1 60 24.5V34H4Z" fill="url(#g)"/>
+<rect x="4.5" y="19.5" width="55" height="32" rx="5" fill="none" stroke="#fff" stroke-opacity=".38"/>
+<g fill="#fff" fill-opacity=".96" stroke="none">
+<circle cx="29" cy="43" r="3.8"/>
+<rect x="31.8" y="28.5" width="2.8" height="14.6" rx="1.2"/>
+<path d="M34.6 28.5l7.4 2.6v5.4l-7.4-2.6Z"/>
+</g>
+</svg>

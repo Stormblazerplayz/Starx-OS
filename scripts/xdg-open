@@ -1,0 +1,111 @@
+#!/usr/bin/python3
+# xdg-open for a Starx image that has no xdg-utils. Written by starx-app; enough for what apps ask of it:
+#   a link or file for which an app registered in ~/.config/mimeapps.list (x-scheme-handler/NAME) -> that app, with the link;
+#   any other web link -> the Starx browser;  a folder -> the file manager;  an html/pdf/text/picture file -> the browser.
+# XDG_OPEN_DRY=1 prints what it would run instead of running it.
+import os, re, shlex, subprocess, sys, urllib.parse
+
+HOME = os.path.expanduser("~")
+DIRS = [HOME + "/.local/share/applications", HOME + "/.local/prefix/usr/share/applications", "/usr/local/share/applications", "/usr/share/applications"]
+
+
+def default_for(mime):
+    for path in (HOME + "/.config/mimeapps.list", "/usr/share/applications/mimeapps.list"):
+        try:
+            section = None
+            for ln in open(path):
+                s = ln.strip()
+                if s.startswith("["):
+                    section = s[1:-1]
+                elif section == "Default Applications" and s.startswith(mime + "="):
+                    for d in s.split("=", 1)[1].split(";"):
+                        if d and any(os.path.exists(os.path.join(x, d)) for x in DIRS):
+                            return d
+        except OSError:
+            pass
+    return None
+
+
+def exec_of(desktop_id):
+    for d in DIRS:
+        p = os.path.join(d, desktop_id)
+        if os.path.exists(p):
+            in_entry = False
+            for ln in open(p):
+                s = ln.strip()
+                if s.startswith("["):
+                    in_entry = s == "[Desktop Entry]"
+                elif in_entry and s.startswith("Exec="):
+                    return s[5:]
+    return None
+
+
+def launch(argv):
+    if os.environ.get("XDG_OPEN_DRY"):
+        print(" ".join(shlex.quote(a) for a in argv))
+        sys.exit(0)
+    try:
+        subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+    except OSError as e:
+        print("xdg-open: %s: %s" % (argv[0], e), file=sys.stderr)
+        sys.exit(4)
+    sys.exit(0)
+
+
+def run_desktop(desktop_id, target):
+    ex = exec_of(desktop_id)
+    if not ex:
+        return False
+    argv = []
+    for tok in shlex.split(ex):
+        if tok in ("%u", "%U", "%f", "%F"):
+            argv.append(target)
+        elif re.fullmatch(r"%[a-zA-Z]", tok):
+            continue
+        else:
+            argv.append(tok)
+    if target not in argv:
+        argv.append(target)
+    launch(argv)
+
+
+def browser(url):
+    for b in ("/usr/bin/starx-browser", "/usr/bin/firefox"):
+        if os.path.exists(b):
+            launch([b, url])
+    print("xdg-open: no browser found", file=sys.stderr)
+    sys.exit(3)
+
+
+def main():
+    args = [a for a in sys.argv[1:] if not a.startswith("--")]
+    if not args:
+        print("usage: xdg-open URL|FILE", file=sys.stderr)
+        sys.exit(1)
+    target = args[0]
+    scheme = urllib.parse.urlparse(target).scheme.lower()
+    if len(scheme) > 1:                                   # a URL (a single letter would be a Windows drive)
+        d = default_for("x-scheme-handler/" + scheme)
+        if d:
+            run_desktop(d, target)
+        if scheme in ("http", "https", "ftp", "file", "about"):
+            browser(target)
+        print("xdg-open: nothing is registered to open %s: links" % scheme, file=sys.stderr)
+        sys.exit(3)
+    path = os.path.abspath(os.path.expanduser(target))
+    if not os.path.exists(path):
+        print("xdg-open: %s does not exist" % target, file=sys.stderr)
+        sys.exit(2)
+    if os.path.isdir(path):
+        for fm in (HOME + "/.local/prefix/usr/bin/pcmanfm", "/usr/bin/pcmanfm"):
+            if os.path.exists(fm):
+                launch([fm, path])
+        print("xdg-open: no file manager found", file=sys.stderr)
+        sys.exit(3)
+    if os.path.splitext(path)[1].lower() in (".html", ".htm", ".xhtml", ".pdf", ".txt", ".png", ".jpg", ".jpeg", ".gif", ".svg", ".webp", ".md"):
+        browser("file://" + urllib.parse.quote(path))
+    print("xdg-open: no app is set up to open %s" % target, file=sys.stderr)
+    sys.exit(3)
+
+
+main()

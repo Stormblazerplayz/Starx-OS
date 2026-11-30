@@ -75,6 +75,12 @@ impl Text {
         &self.cache[&key]
     }
 
+    /// Whether a glyph is already rasterised, so drawing it can borrow it
+    /// instead of copying it.
+    fn has(&self, ch: char, px: f32, bold: bool) -> bool {
+        self.cache.contains_key(&Key { ch, px: px.to_bits(), bold })
+    }
+
     /// Advance width of `s`, in pixels.
     pub fn width(&self, s: &str, px: f32, bold: bool) -> f32 {
         let face = self.face(bold);
@@ -115,7 +121,15 @@ impl Text {
 
         for (c, advance) in plan {
             if c != ' ' {
-                let (m, bitmap) = self.glyph(c, px, bold).clone();
+                // Rasterised on first sight, then only ever borrowed. This used
+                // to clone the glyph's bitmap for every character of every
+                // string on every frame -- an allocation and a copy per letter --
+                // which is most of what drawing text cost, and a panel that is
+                // redrawn sixty times a second has a great deal of text.
+                if !self.has(c, px, bold) {
+                    self.glyph(c, px, bold);
+                }
+                let (m, bitmap) = &self.cache[&Key { ch: c, px: px.to_bits(), bold }];
                 let gx = (pen + m.xmin as f32).round() as i32;
                 // fontdue measures ymin up from the baseline; the pixmap's y
                 // grows downward, hence the flip.

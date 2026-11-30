@@ -1,0 +1,215 @@
+--- a/crates/starx-compositor/src/main.rs
++++ b/crates/starx-compositor/src/main.rs
+@@ -102,7 +102,10 @@
+     PopupSurface, PositionerState, ToplevelSurface, XdgPopupSurfaceData, XdgShellHandler,
+     XdgShellState, XdgToplevelSurfaceData,
+ };
+-use smithay::wayland::selection::data_device::set_data_device_focus;
++use smithay::wayland::selection::data_device::{
++    request_data_device_client_selection, set_data_device_focus, set_data_device_selection,
++};
++use smithay::wayland::selection::{SelectionSource, SelectionTarget};
+ use smithay::wayland::selection::primary_selection::{
+     set_primary_focus, PrimarySelectionHandler, PrimarySelectionState,
+ };
+@@ -196,6 +199,9 @@
+ desktops              every workspace's name, in order
+ send <n>|<name>|next|prev  put the focused window on another workspace
+ type <text>           type text, in whatever layout the keyboard has
++clipboard             what is copied: `clipboard` then the text on the
++                      next line (empty when nothing is)
++clipboard set <text>  copy text, as if a window had; Ctrl+V pastes it
+ screenshot <path>     write the next frame there
+ wallpaper [<n>|<name>]  which one is on, or put another one on
+ help                  this list
+@@ -303,9 +309,17 @@
+ }
+ 
+ fn incoming(raw: &str) -> &str {
+-    if raw.starts_with("type ") { raw } else { raw.trim() }
++    if raw.starts_with("type ") || raw.starts_with("clipboard set ") { raw } else { raw.trim() }
+ }
+ 
++/// Text formats offered when the desktop itself holds the clipboard, and the
++/// order a window's offer is read in. GTK and Firefox ask for the first; the
++/// last three are what X11-era programs under Xwayland know.
++const CLIP_MIMES: [&str; 5] = ["text/plain;charset=utf-8", "text/plain", "UTF8_STRING", "TEXT", "STRING"];
++/// The most `clipboard` answers with: one datagram, well inside what the
++/// agent reads (64 KiB).
++const CLIP_MAX: usize = 60_000;
++
+ fn ctl_path(socket: &str) -> std::path::PathBuf {
+     let dir = std::env::var("XDG_RUNTIME_DIR").unwrap_or_else(|_| "/tmp".into());
+     std::path::Path::new(&dir).join(format!("{socket}-ctl"))
+@@ -762,6 +776,11 @@
+     shot_request: Option<String>,
+     /// Needed to tell a client it holds the selection.
+     display_handle: DisplayHandle,
++    /// The clipboard, when the desktop itself holds it (`clipboard set`).
++    clip_text: Option<String>,
++    /// What the window holding the clipboard offers it as; empty when no
++    /// window does.
++    clip_mimes: Vec<String>,
+     /// Menus, dropdowns and tooltips. They are not windows and never enter the
+     /// Space: each one belongs to the surface that opened it, and is drawn as
+     /// part of that window.
+@@ -1289,6 +1308,45 @@
+         Some((sock, path))
+     }
+ 
++    /// `clipboard`: the text on the clipboard. Answered here when the desktop
++    /// holds it or nobody does; when a window holds it, the window is asked to
++    /// write it into a pipe and a thread answers `from` once it has (or after
++    /// 3 s), so a slow or hung window never stops the desktop drawing.
++    fn clipboard_get(&mut self, from: Option<&std::path::PathBuf>) -> Option<String> {
++        if let Some(text) = &self.clip_text {
++            return Some(format!("clipboard\n{text}"));
++        }
++        let Some(mime) = CLIP_MIMES.iter().find(|m| self.clip_mimes.iter().any(|o| o == *m)) else {
++            // Nothing copied, or only pictures and files: no text either way.
++            return Some("clipboard\n".into());
++        };
++        let Some(from) = from.cloned() else { return None };
++        let Some(sock) = self.ctl.as_ref().and_then(|c| c.try_clone().ok()) else {
++            return Some("err clipboard: no socket to answer on".into());
++        };
++        let (rd, wr) = match std::io::pipe() {
++            Ok(p) => p,
++            Err(e) => return Some(format!("err clipboard: pipe: {e}")),
++        };
++        let seat = self.seat.clone();
++        // Our copy of the write end goes once the request is on its way, so
++        // the reader sees the end of the text when the window closes its own.
++        if let Err(e) = request_data_device_client_selection(&seat, mime.to_string(), OwnedFd::from(wr)) {
++            return Some(format!("err clipboard: {e:?}"));
++        }
++        let spawned = std::thread::Builder::new().name("starx-clip".into()).spawn(move || {
++            let reply = match read_pipe(rd, CLIP_MAX, std::time::Duration::from_secs(3)) {
++                Ok(bytes) => format!("clipboard\n{}", String::from_utf8_lossy(&bytes)),
++                Err(e) => format!("err clipboard: {e}"),
++            };
++            let _ = sock.send_to(reply.as_bytes(), &from);
++        });
++        match spawned {
++            Ok(_) => None,
++            Err(e) => Some(format!("err clipboard: {e}")),
++        }
++    }
++
+     /// Note where a window is now, so it can be put back there later.
+     fn remember_place(&mut self, window: &Window) {
+         if let Some(at) = self.space.element_location(window) {
+@@ -1455,8 +1513,16 @@
+             // goes missing is otherwise indistinguishable from one that was
+             // acted on, which makes anything scripted against this socket
+             // unreliable in a way that is very hard to see.
+-            let reply = self.control(&msg);
+-            if let (Some(ctl), Some(from)) = (self.ctl.as_ref(), from.as_ref()) {
++            // Reading what a window copied is the one question answered
++            // later, from another thread: the window has to be sent the
++            // request and write its answer, and this thread is the one that
++            // would send it.
++            let reply = if msg == "clipboard" && self.lock.is_none() {
++                self.clipboard_get(from.as_ref())
++            } else {
++                Some(self.control(&msg))
++            };
++            if let (Some(reply), Some(ctl), Some(from)) = (reply, self.ctl.as_ref(), from.as_ref()) {
+                 let _ = ctl.send_to(reply.as_bytes(), from);
+             }
+         }
+@@ -1837,6 +1903,20 @@
+         if msg == "help" {
+             return VERBS.into();
+         }
++        // clipboard set <text> -- the desktop holds the clipboard; a paste in
++        // any window gets this text.
++        if let Some(text) = msg.strip_prefix("clipboard set ") {
++            self.clip_text = Some(text.to_string());
++            self.clip_mimes.clear();
++            let seat = self.seat.clone();
++            set_data_device_selection(
++                &self.display_handle,
++                &seat,
++                CLIP_MIMES.iter().map(|m| m.to_string()).collect(),
++                (),
++            );
++            return "ok".into();
++        }
+         // screenshot <path>: write the next composited frame there.
+         if let Some(path) = msg.strip_prefix("screenshot ") {
+             self.shot_request = Some(path.trim().to_string());
+@@ -3191,6 +3271,64 @@
+ 
+ impl SelectionHandler for Starx {
+     type SelectionUserData = ();
++
++    /// A window copied something (or the clipboard emptied): the desktop no
++    /// longer holds it, and `clipboard` reads from that window.
++    fn new_selection(&mut self, ty: SelectionTarget, source: Option<SelectionSource>, _seat: Seat<Self>) {
++        if ty == SelectionTarget::Clipboard {
++            self.clip_text = None;
++            self.clip_mimes = source.map(|s| s.mime_types()).unwrap_or_default();
++        }
++    }
++
++    /// A window is pasting what `clipboard set` put there.
++    fn send_selection(&mut self, ty: SelectionTarget, _mime: String, fd: OwnedFd, _seat: Seat<Self>, _: &()) {
++        if ty != SelectionTarget::Clipboard {
++            return;
++        }
++        let text = self.clip_text.clone().unwrap_or_default();
++        // A thread, because a pipe holds 64 KiB and a window that never reads
++        // would otherwise stall the desktop on a long text.
++        let _ = std::thread::Builder::new().name("starx-paste".into()).spawn(move || {
++            let mut f = std::fs::File::from(fd);
++            let _ = std::io::Write::write_all(&mut f, text.as_bytes());
++        });
++    }
++}
++
++/// Everything from a pipe until its writer closes it, at most `max` bytes,
++/// or an error once `limit` has passed without the end. Non-blocking with
++/// short naps rather than a blocking read: a window that never closes its end
++/// must not hold this thread and the pipe for good.
++fn read_pipe(rd: std::io::PipeReader, max: usize, limit: std::time::Duration) -> Result<Vec<u8>, String> {
++    use smithay::reexports::rustix::fs::{fcntl_getfl, fcntl_setfl, OFlags};
++    use std::io::Read;
++    let mut rd = rd;
++    let flags = fcntl_getfl(&rd).map_err(|e| format!("fcntl: {e}"))?;
++    fcntl_setfl(&rd, flags | OFlags::NONBLOCK).map_err(|e| format!("fcntl: {e}"))?;
++    let deadline = std::time::Instant::now() + limit;
++    let mut out = Vec::new();
++    let mut buf = [0u8; 8192];
++    loop {
++        match rd.read(&mut buf) {
++            Ok(0) => return Ok(out),
++            Ok(n) => {
++                let take = n.min(max - out.len());
++                out.extend_from_slice(&buf[..take]);
++                if out.len() >= max {
++                    return Ok(out);
++                }
++            }
++            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
++                if std::time::Instant::now() >= deadline {
++                    return Err("the window holding it did not hand it over".into());
++                }
++                std::thread::sleep(std::time::Duration::from_millis(10));
++            }
++            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
++            Err(e) => return Err(format!("read: {e}")),
++        }
++    }
+ }
+ 
+ impl DataDeviceHandler for Starx {
+@@ -4310,6 +4448,8 @@
+         current: 0,
+         shot_request: None,
+         display_handle: dh.clone(),
++        clip_text: None,
++        clip_mimes: Vec::new(),
+         output: output.clone(),
+         pointer_loc: (0.0, 0.0).into(),
+         drag: None,

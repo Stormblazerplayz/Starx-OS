@@ -1,0 +1,13 @@
+[package]
+name = "starx-motion"
+description = "Starx motion — the curves and springs every animation on the desktop shares"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+# No dependencies, on purpose. This is arithmetic over a clock: two programs
+# (the compositor and the shell) link it, and the one thing it must never do is
+# make either of them wait for anything.
+
+[lib]
+path = "src/lib.rs"

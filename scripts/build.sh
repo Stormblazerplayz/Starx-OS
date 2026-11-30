@@ -65,7 +65,12 @@ fi
 
 # ------------------------------------------------------------------ 3. YOUR INIT
 say "Building starx-init"
-cargo build --release --target x86_64-unknown-linux-musl \
+# Only starx-init. This is a virtual workspace, so without -p cargo builds
+# every member for musl -- including the compositor and the browser, which want
+# libinput, libseat, gbm, GTK and WebKit, none of which exist as musl builds
+# here. The step then fails at pkg-config before it has built the one binary it
+# actually needs.
+cargo build --release -p starx-init --target x86_64-unknown-linux-musl \
     --manifest-path "$ROOT/Cargo.toml"
 
 INIT_BIN="$CARGO_TARGET_DIR/x86_64-unknown-linux-musl/release/starx-init"

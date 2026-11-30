@@ -26,8 +26,11 @@ $name = 'agentlite'
 # the guest during a test. Without it, the 05:07/05:09 test boots let 6 or so
 # Firefox requests out to Mozilla/Google through orbitvm.
 $cmdline = 'console=ttyS0,115200 acpi=off nolapic noapic pci=conf1 no_timer_check io_delay=none loglevel=4 starx.lite=1 starx.data=/dev/vdb starx.desktops=Ace,Nova,Pebble,Lumen starx.offline=1'
-$out = Join-Path $run 'lite-out.txt'
-$err = Join-Path $run 'lite-err.txt'
+# Fresh log names per run too: files written by an earlier run were seen to stay
+# unwritable from PowerShell afterwards (and a redirect into one silently kept
+# the old content).
+$out = Join-Path $lite 'out.txt'
+$err = Join-Path $lite 'err.txt'
 $a = @('orbitvm.dll', 'boot', '--name', $name, '--kernel', "`"$lite\vmlinuz`"", '--initrd', "`"$lite\initrd.img`"",
        '--cmdline', "`"$cmdline`"", '--ram', '1024', '--timeout', "$Timeout",
        '--cdrom', "`"$lite\starx-lite.sqfs`"", '--disk', "`"$lite\data.img`"", '--proxy-allow-loopback')
@@ -35,16 +38,18 @@ $p = Start-Process -FilePath $dotnet -ArgumentList $a -WorkingDirectory $run -Wi
      -RedirectStandardOutput $out -RedirectStandardError $err -PassThru
 $null = $p.Handle
 
+$reqn = 0
 function Ctl([string] $json, [int] $max = 700) {
-    $f = Join-Path $run 'lite-req.json'
+    $script:reqn++
+    $f = Join-Path $lite "req-$($script:reqn).json"
     [System.IO.File]::WriteAllText($f, $json)
     $o = (& $dotnet (Join-Path $run 'orbitvm.dll') ctl --name $name "@$f" 2>&1) -join "`n"
     $s = if ($o.Length -gt $max) { $o.Substring(0, $max) + "...($($o.Length) chars)" } else { $o }
     "REQ $json`n  -> $s"
 }
 function Shot([string] $file) {
-    & $dotnet (Join-Path $run 'orbitvm.dll') ctl --name $name shot (Join-Path $run $file) 2>&1 | Out-Null
-    "shot: $file"
+    & $dotnet (Join-Path $run 'orbitvm.dll') ctl --name $name shot (Join-Path $lite $file) 2>&1 | Out-Null
+    "shot: $(Join-Path $lite $file)"
 }
 $deadline = (Get-Date).AddSeconds(180)
 do {
@@ -85,6 +90,16 @@ d = o.open('http://127.0.0.1:%s/big.bin' % sys.argv[1], timeout=90).read()
 print(len(d), 'bytes in', round(time.time() - t, 2), 's', hashlib.sha256(d).hexdigest())
 p = o.open('http://127.0.0.1:%s/page2.html' % sys.argv[1], timeout=30).read().decode()
 print('page2 title ok' if '<title>Page Two</title>' in p else 'page2 wrong: ' + p[:200])
+import threading
+sums = []
+def one():
+    d = o.open('http://127.0.0.1:%s/big.bin' % sys.argv[1], timeout=120).read()
+    sums.append(hashlib.sha256(d).hexdigest())
+t = time.time()
+th = [threading.Thread(target=one) for _ in range(8)]
+[x.start() for x in th]
+[x.join() for x in th]
+print('8 parallel x 5 MB in', round(time.time() - t, 2), 's;', len(sums), 'done;', 'all same' if len(set(sums)) == 1 else 'DIFFERENT', sums[0] if sums else '')
 "@
 $b64 = [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($py))
 Ctl ('{"op":"write_file","path":"~/proxytest.py","data_b64":"' + $b64 + '"}')
@@ -100,6 +115,7 @@ $null = $p.WaitForExit(90000)
 if (-not $p.HasExited) { Stop-Process -Id $p.Id -Force; "orbitvm did not exit in 90 s; stopped" }
 "orbitvm exit code: $($p.ExitCode)  (0 = clean power-off through starx-init)"
 Get-Content $out | Select-String -Pattern 'starx-agent|powering|off after' | Select-Object -Last 12 | ForEach-Object { $_.Line }
+Get-Content $err | Select-String -Pattern 'proxy opened' | ForEach-Object { "orbitvm says: " + $_.Line.Trim() }
 if (-not $KeepCopies) {
     # Only this run's own copies, in this run's own folder. Through WSL: from
     # PowerShell these files were seen refusing deletion for a while after a run.

@@ -1,0 +1,4 @@
+E:root@orbit:~#
+S:sleep 12; echo AR''A; for i in 1 2 3; do pkill -x starx-agent; sleep 6; done; pgrep -x starx-agent >/dev/null && echo agent-back; echo AR''B\n
+E:ARB
+S:poweroff\n

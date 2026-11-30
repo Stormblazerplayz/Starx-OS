@@ -1,0 +1,19 @@
+# The web proxy for Starx Full: starx-agent in --proxy-only mode, carrying this machine's web traffic over the Orbit link. The host opens
+# each connection; the machine has no network card. Only the proxy runs: the agent refuses every control operation (exec, files,
+# screen, input), so the host gives this machine the web and nothing else. Lite runs the whole agent on the same link.
+#
+# /dev/hvc0 is the link. The proxy listens on 127.0.0.1:3128, where starx.service and /etc/profile.d/starx-proxy.sh point.
+
+[Unit]
+Description=Starx web proxy (over the Orbit link; no control operations)
+After=local-fs.target
+# Only where the Orbit link exists. On a machine without /dev/hvc0 (real hardware) the unit is skipped, not retried in a loop.
+ConditionPathExists=/dev/hvc0
+
+[Service]
+ExecStart=/usr/bin/starx-agent --proxy-only --link /dev/hvc0 --proxy-port 3128 --user starx
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

@@ -6,7 +6,10 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
-smithay = { version = "0.7", default-features = false, features = [
+starx-wallpaper = { path = "../starx-wallpaper" }
+# The curves and springs every animation shares with the shell.
+starx-motion = { path = "../starx-motion" }
+smithay ={ version = "0.7", default-features = false, features = [
     "backend_winit",     # run as a window during development
     # Run on real hardware: a DRM/KMS display, GBM buffers, libinput devices,
     # and a libseat session to be granted them. This is what lets the ISO boot

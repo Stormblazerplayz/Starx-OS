@@ -1,0 +1,10 @@
+E:root@orbit:~#
+S:sleep 20; echo CL''A; starxctl clipboard; starxctl "clipboard set $(printf 'h\xc3\xa9llo w\xc3\xb6rld \xe2\x9c\x93 42')"; starxctl clipboard; echo CL''B\n
+E:CLB
+S:starxctl spawn; sleep 4; starxctl list; starxctl 'type cat > /tmp/pasted'; starxctl 'key 36'; sleep 1; starxctl 'key 37+50+55'; sleep 1; starxctl 'key 36' 'key 37+40'; sleep 2; echo "pasted: [$(cat /tmp/pasted)]"; echo CL''C\n
+E:CLC
+S:starxctl "type printf '\\033]52;c;%s\\a' \$(printf from-foot-42 | base64)"; starxctl 'key 36'; sleep 2; echo CL''D; starxctl clipboard; echo CL''E\n
+E:CLE
+S:sleep 45; echo CL''F; starxctl clipboard; echo CL''G\n
+E:CLG
+S:poweroff\n

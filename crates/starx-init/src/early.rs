@@ -17,7 +17,7 @@
 //! No busybox and no shell: one static binary, so there is nothing here to
 //! keep in step with the image.
 
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::time::Duration;
 
 use crate::console::{banner, say};
@@ -36,6 +36,10 @@ enum Upper {
 }
 
 pub fn run(cmd: &Cmdline) -> ! {
+    // The animation owns the screen: no text on it (the serial line still gets every line).
+    if cmd.get("starx.splash") == Some("1") && std::path::Path::new("/splash").exists() {
+        crate::console::screen_off();
+    }
     banner("Starx Lite", "starting");
 
     for (src, target, fs) in [("sysfs", "/sys", "sysfs"), ("devtmpfs", "/dev", "devtmpfs")] {
@@ -46,6 +50,9 @@ pub fn run(cmd: &Cmdline) -> ! {
             }
         }
     }
+    // Before anything slow: orbitvm's first hello comes 1 s into the boot.
+    sys::hold_link_raw(true);
+    start_splash(cmd);
 
     // ---- the system image ---------------------------------------------------
     let system_dev = cmd
@@ -170,6 +177,24 @@ pub fn run(cmd: &Cmdline) -> ! {
 
     let init = cmd.get("init").unwrap_or("/sbin/init").to_string();
     switch_root(&init);
+}
+
+/// The boot animation: the Starx logo, drawn straight onto the screen from the
+/// first second. Only when the command line says `starx.splash=1` (a machine
+/// for the bots does not get it) and this initramfs carries /splash.
+///
+/// It is a child of this process, outlives the switch_root, and ends by itself
+/// when the desktop has the screen (or after a minute). Never waited for:
+/// starting it must cost nothing here, and a failure is one line in the log,
+/// not a machine that does not boot.
+fn start_splash(cmd: &Cmdline) {
+    if cmd.get("starx.splash") != Some("1") || !std::path::Path::new("/splash").exists() {
+        return;
+    }
+    match Command::new("/splash").arg("--boot").stdin(Stdio::null()).stdout(Stdio::null()).spawn() {
+        Ok(child) => say(&format!("boot animation started (pid {})", child.id())),
+        Err(e) => say(&format!("boot animation not started: {e}")),
+    }
 }
 
 /// The data disk: format it if it is brand new, then mount it.

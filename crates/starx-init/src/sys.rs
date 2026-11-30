@@ -185,6 +185,48 @@ pub fn loopback_up() -> io::Result<()> {
     Ok(())
 }
 
+/// The descriptor PID 1 keeps the Orbit link on, in both stages.
+pub const LINK_FD: libc::c_int = 9;
+pub const LINK_DEV: &str = "/dev/hvc0";
+
+/// Keep the Orbit link (`/dev/hvc0`) open in raw mode for the life of the
+/// machine, on `LINK_FD`.
+///
+/// orbitvm sends hello frames every 2 s until starx-agent answers. The
+/// virtio console holds them until something opens hvc0, and the first open
+/// runs them through the terminal line discipline as it stands -- echo on --
+/// before the agent's own switch to raw mode, so the host got its own JSON
+/// back as garbage frames (`link: bad frame length ...`). hvc also resets the
+/// line settings at every last close, so each agent restart reopened the same
+/// window. Opened here, before the first hello and never closed, the line is
+/// raw from the start and stays raw; the agent's opens share this terminal.
+///
+/// `exec_safe`: the descriptor survives exec (stage one hands it to stage
+/// two); stage two marks it close-on-exec so no service inherits it.
+pub fn hold_link_raw(exec_safe: bool) -> bool {
+    unsafe {
+        let held = libc::fcntl(LINK_FD, libc::F_GETFD) >= 0 && libc::isatty(LINK_FD) == 1;
+        if !held {
+            let path = cstr(LINK_DEV);
+            let fd = libc::open(path.as_ptr(), libc::O_RDWR | libc::O_NOCTTY | libc::O_NONBLOCK);
+            if fd < 0 {
+                return false;
+            }
+            let mut t: libc::termios = std::mem::zeroed();
+            if libc::tcgetattr(fd, &mut t) == 0 {
+                libc::cfmakeraw(&mut t);
+                libc::tcsetattr(fd, libc::TCSANOW, &t);
+            }
+            if fd != LINK_FD {
+                libc::dup2(fd, LINK_FD);
+                libc::close(fd);
+            }
+        }
+        libc::fcntl(LINK_FD, libc::F_SETFD, if exec_safe { 0 } else { libc::FD_CLOEXEC });
+    }
+    true
+}
+
 /// Write one byte to an I/O port. PID 1 runs as root with CAP_SYS_RAWIO, which
 /// is what ioperm(2) asks for.
 pub fn outb(port: u16, value: u8) -> io::Result<()> {

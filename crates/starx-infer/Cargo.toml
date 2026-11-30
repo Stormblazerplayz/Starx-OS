@@ -1,0 +1,21 @@
+[package]
+name = "starx-infer"
+description = "Starx's own language model runtime — GGUF in, tokens out"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+# mmap(2) and nothing else. The weights are 85 MB and the desktop they share a
+# machine with idles at ~590 MB, so reading them into an anonymous allocation
+# would cost that whole 85 MB of RSS permanently. Mapped from the file they are
+# page cache: shared, evictable, and free to a second process.
+#
+# There is deliberately no other dependency here. The point of this crate is
+# that Starx runs its own model rather than shipping somebody else's runtime,
+# and pulling in an inference library to do it would miss the point entirely.
+libc = "0.2"
+
+[[bin]]
+name = "starx-infer"
+path = "src/main.rs"

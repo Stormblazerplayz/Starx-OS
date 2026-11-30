@@ -175,7 +175,16 @@ impl Icons {
 
     /// Draw an icon to fit `r`, centred, preserving its aspect ratio.
     pub fn draw(&mut self, pm: &mut Pixmap, r: Rect, names: &[&str]) -> bool {
+        self.draw_alpha(pm, r, names, 1.0)
+    }
+
+    /// The same, at a given opacity. For anything that is fading in or out: an
+    /// icon cannot be faded after the fact, because by then it is pixels.
+    pub fn draw_alpha(&mut self, pm: &mut Pixmap, r: Rect, names: &[&str], alpha: f32) -> bool {
         let Some(icon) = self.get(names) else { return false };
+        if alpha <= 0.004 {
+            return true;
+        }
         let (iw, ih) = (icon.width() as f32, icon.height() as f32);
         if iw <= 0.0 || ih <= 0.0 {
             return false;
@@ -190,6 +199,7 @@ impl Icons {
             icon.as_ref(),
             &PixmapPaint {
                 quality: FilterQuality::Bilinear,
+                opacity: alpha.clamp(0.0, 1.0),
                 ..Default::default()
             },
             // Scale first, then place: draw_pixmap's integer position is in

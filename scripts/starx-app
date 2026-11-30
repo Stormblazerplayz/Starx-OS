@@ -1,0 +1,670 @@
+#!/usr/bin/python3
+# starx-app: put apps on Starx without root.
+#
+#   starx-app list [--check]        what can be installed, what is, and (with --check) what is newest
+#   starx-app install NAME          claude-desktop | claude-code
+#   starx-app update NAME           the same as install: fetch the newest and swap it in
+#   starx-app remove NAME           take it off again (the downloaded files in ~/.cache/starx-app stay until you delete them)
+#   starx-app                       in a terminal, with no arguments: a numbered chooser (the start menu's "Install apps" runs this)
+#
+# Everything lands under your home folder: programs in ~/.local/opt (Claude Code in ~/.local/share/claude), launchers in
+# ~/.local/bin, a menu entry in ~/.local/share/applications - which is where the Starx start menu already looks. Nothing here
+# needs root and nothing outside your home folder is touched.
+#
+# Downloads are checked, not trusted: the connection must verify (this tool never switches certificate checking off) and the file
+# must match the SHA-256 that the publisher's own index or manifest gives for it. Claude Desktop comes from Anthropic's apt
+# repository (downloads.claude.ai/claude-desktop/apt/stable, the newest version in its Packages index); Claude Code from the
+# release manifest at downloads.claude.ai/claude-code-releases. A bad download is deleted.
+#
+# Why a tool of its own: a Starx image has no curl and no wget (and may have no xdg-open); Python is always there, and dpkg-deb.
+# For a person's own Starx machine only. Starx Lite is the Orbit bots' image and does not carry this tool.
+import hashlib
+import json
+import os
+import platform
+import re
+import shutil
+import ssl
+import stat
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+
+HOME = os.path.expanduser("~")
+OPT = HOME + "/.local/opt"
+BIN = HOME + "/.local/bin"
+APPS = HOME + "/.local/share/applications"
+CACHE = HOME + "/.cache/starx-app"
+STATE = HOME + "/.local/share/starx-app/installed.json"
+SITE = "https://downloads.claude.ai"
+VERSION = "1"
+
+
+def say(*a):
+    print(*a, flush=True)
+
+
+def die(msg, code=1):
+    print("starx-app: " + msg, file=sys.stderr, flush=True)
+    sys.exit(code)
+
+
+# ---------------------------------------------------------------- network
+
+def _open(url, headers=None, timeout=60):
+    req = urllib.request.Request(url, headers=dict({"User-Agent": "starx-app/" + VERSION}, **(headers or {})))
+    try:
+        return urllib.request.urlopen(req, timeout=timeout)
+    except urllib.error.URLError as e:
+        if isinstance(getattr(e, "reason", None), ssl.SSLCertVerificationError) or "CERTIFICATE_VERIFY_FAILED" in str(e):
+            die("the connection to %s cannot be verified (%s). Something between this machine and the internet is re-signing the "
+                "connection; starx-app will not turn the check off. Nothing was downloaded." % (url.split("/")[2], e.reason))
+        die("could not reach %s: %s (is the machine online? Under orbitvm the internet comes through starx-agent's proxy)" % (url.split("/")[2], getattr(e, "reason", e)))
+    except Exception as e:  # noqa: BLE001
+        die("could not reach %s: %s" % (url.split("/")[2], e))
+
+
+def get(url, timeout=60):
+    with _open(url, timeout=timeout) as r:
+        return r.read()
+
+
+def download(url, dest, sha256, size):
+    """Download to dest (resuming a .part file), keep the page cache small, keep the file only if size and SHA-256 match."""
+    os.makedirs(os.path.dirname(dest), exist_ok=True)
+    if os.path.exists(dest) and _sha(dest) == sha256:
+        say("  already downloaded and verified: " + os.path.basename(dest))
+        return
+    part = dest + ".part"
+    h = hashlib.sha256()
+    have = 0
+    if os.path.exists(part):
+        with open(part, "rb") as f:
+            while True:
+                b = f.read(1 << 20)
+                if not b:
+                    break
+                h.update(b)
+                have += len(b)
+        if have > size:
+            os.remove(part)
+            h = hashlib.sha256()
+            have = 0
+    hdrs = {"Range": "bytes=%d-" % have} if have else {}
+    t0 = time.time()
+    n = last = have
+    with _open(url, hdrs, timeout=60) as r:
+        if have and getattr(r, "status", 200) != 206:
+            h = hashlib.sha256()
+            have = n = last = 0
+        with open(part, "ab" if have else "wb") as f:
+            fd = f.fileno()
+            while True:
+                b = r.read(1 << 20)
+                if not b:
+                    break
+                f.write(b)
+                h.update(b)
+                n += len(b)
+                if n - last >= (16 << 20):
+                    f.flush()
+                    os.fsync(fd)
+                    try:
+                        os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
+                    except OSError:
+                        pass
+                    last = n
+                    say("  %d of %d MB  (%.1f MB/s)" % (n >> 20, size >> 20, (n - have) / max(time.time() - t0, 0.001) / 1e6))
+            f.flush()
+            os.fsync(fd)
+    if n != size or h.hexdigest() != sha256:
+        os.remove(part)
+        die("the download did not match what the publisher lists (got %d bytes, sha256 %s; wanted %d bytes, %s). It was deleted." % (n, h.hexdigest(), size, sha256))
+    os.replace(part, dest)
+    say("  downloaded and verified (%d MB, sha256 %s...)" % (n >> 20, sha256[:12]))
+
+
+def _sha(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        while True:
+            b = f.read(1 << 20)
+            if not b:
+                break
+            h.update(b)
+    return h.hexdigest()
+
+
+# ---------------------------------------------------------------- small helpers
+
+def deb_arch():
+    m = platform.machine()
+    return {"x86_64": "amd64", "amd64": "amd64", "aarch64": "arm64", "arm64": "arm64"}.get(m) or die("no build for " + m)
+
+
+def claude_platform():
+    m = platform.machine()
+    return {"x86_64": "linux-x64", "amd64": "linux-x64", "aarch64": "linux-arm64", "arm64": "linux-arm64"}.get(m) or die("no build for " + m)
+
+
+def vkey(v):
+    return tuple(int(x) for x in re.findall(r"\d+", v))
+
+
+def packages(text):
+    for block in re.split(r"\n\n+", text):
+        f, key = {}, None
+        for line in block.split("\n"):
+            if line[:1] in (" ", "\t") and key:
+                f[key] += "\n" + line.strip()
+            elif ":" in line:
+                key, _, val = line.partition(":")
+                f[key] = val.strip()
+        if f:
+            yield f
+
+
+def load_state():
+    try:
+        with open(STATE) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {}
+
+
+def save_state(s):
+    os.makedirs(os.path.dirname(STATE), exist_ok=True)
+    tmp = STATE + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(s, f, indent=2)
+    os.replace(tmp, STATE)
+
+
+def write_file(path, text, mode=0o644):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = path + ".tmp"
+    with open(tmp, "w") as f:
+        f.write(text)
+    os.chmod(tmp, mode)
+    os.replace(tmp, path)
+
+
+def need_space(nbytes):
+    free = shutil.disk_usage(HOME).free
+    if free < nbytes:
+        die("not enough room: %d MB free in your home folder, about %d MB needed" % (free >> 20, nbytes >> 20))
+
+
+def ensure_path_lines():
+    line = 'export PATH="$HOME/.local/bin:$PATH"'
+    for rc in (HOME + "/.profile", HOME + "/.bashrc"):
+        try:
+            text = open(rc).read() if os.path.exists(rc) else ""
+        except OSError:
+            continue
+        if ".local/bin" not in text:
+            with open(rc, "a") as f:
+                f.write("\n# added by starx-app: programs it installs live in ~/.local/bin\n" + line + "\n")
+
+
+def set_default_handler(mime, desktop_id):
+    """~/.config/mimeapps.list: the freedesktop place that says which app opens x-scheme-handler/NAME (what a browser consults)."""
+    path = HOME + "/.config/mimeapps.list"
+    text = open(path).read() if os.path.exists(path) else ""
+    for section in ("Default Applications", "Added Associations"):
+        text = _set_in_section(text, section, mime, desktop_id)
+    write_file(path, text)
+
+
+def _set_in_section(text, section, key, value):
+    """One 'key=value;' line in one [section] of an ini file: replaced where it is, added to the section, or the section added."""
+    out, in_sec, placed, found = [], False, False, False
+    for ln in (text.split("\n") if text else []):
+        s = ln.strip()
+        if s.startswith("["):
+            if in_sec and not placed:
+                out.append("%s=%s;" % (key, value))
+                placed = True
+            in_sec = s == "[" + section + "]"
+            found = found or in_sec
+        elif in_sec and s.startswith(key + "="):
+            if not placed:
+                out.append("%s=%s;" % (key, value))
+                placed = True
+            continue
+        out.append(ln)
+    if in_sec and not placed:                       # the section was the last thing in the file
+        while out and out[-1].strip() == "":
+            out.pop()
+        out.append("%s=%s;" % (key, value))
+    if not found:
+        while out and out[-1].strip() == "":
+            out.pop()
+        out += ["", "[%s]" % section, "%s=%s;" % (key, value)]
+    return "\n".join(out).strip("\n") + "\n"
+
+
+def drop_default_handler(mime, desktop_id):
+    path = HOME + "/.config/mimeapps.list"
+    if not os.path.exists(path):
+        return
+    keep = [ln for ln in open(path).read().split("\n") if not (ln.strip().startswith(mime + "=") and desktop_id in ln)]
+    write_file(path, "\n".join(keep))
+
+
+def write_mimeinfo_cache():
+    """What `update-desktop-database` writes (a minimal Starx image does not have it): which desktop files claim which URL schemes."""
+    entries = {}
+    try:
+        names = sorted(os.listdir(APPS))
+    except OSError:
+        return
+    for n in names:
+        if not n.endswith(".desktop"):
+            continue
+        try:
+            text = open(os.path.join(APPS, n)).read()
+        except OSError:
+            continue
+        m = re.search(r"^MimeType=(.*)$", text, re.M)
+        if m:
+            for mt in m.group(1).split(";"):
+                if mt:
+                    entries.setdefault(mt, []).append(n)
+    body = "[MIME Cache]\n" + "".join("%s=%s;\n" % (k, ";".join(v)) for k, v in sorted(entries.items()))
+    write_file(APPS + "/mimeinfo.cache", body)
+
+
+XDG_OPEN = r'''#!/usr/bin/python3
+# xdg-open for a Starx image that has no xdg-utils. Written by starx-app; enough for what apps ask of it:
+#   a link or file for which an app registered in ~/.config/mimeapps.list (x-scheme-handler/NAME) -> that app, with the link;
+#   any other web link -> the Starx browser;  a folder -> the file manager;  an html/pdf/text/picture file -> the browser.
+# XDG_OPEN_DRY=1 prints what it would run instead of running it.
+import os, re, shlex, subprocess, sys, urllib.parse
+
+HOME = os.path.expanduser("~")
+DIRS = [HOME + "/.local/share/applications", HOME + "/.local/prefix/usr/share/applications", "/usr/local/share/applications", "/usr/share/applications"]
+
+
+def default_for(mime):
+    for path in (HOME + "/.config/mimeapps.list", "/usr/share/applications/mimeapps.list"):
+        try:
+            section = None
+            for ln in open(path):
+                s = ln.strip()
+                if s.startswith("["):
+                    section = s[1:-1]
+                elif section == "Default Applications" and s.startswith(mime + "="):
+                    for d in s.split("=", 1)[1].split(";"):
+                        if d and any(os.path.exists(os.path.join(x, d)) for x in DIRS):
+                            return d
+        except OSError:
+            pass
+    return None
+
+
+def exec_of(desktop_id):
+    for d in DIRS:
+        p = os.path.join(d, desktop_id)
+        if os.path.exists(p):
+            in_entry = False
+            for ln in open(p):
+                s = ln.strip()
+                if s.startswith("["):
+                    in_entry = s == "[Desktop Entry]"
+                elif in_entry and s.startswith("Exec="):
+                    return s[5:]
+    return None
+
+
+def launch(argv):
+    if os.environ.get("XDG_OPEN_DRY"):
+        print(" ".join(shlex.quote(a) for a in argv))
+        sys.exit(0)
+    try:
+        subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+    except OSError as e:
+        print("xdg-open: %s: %s" % (argv[0], e), file=sys.stderr)
+        sys.exit(4)
+    sys.exit(0)
+
+
+def run_desktop(desktop_id, target):
+    ex = exec_of(desktop_id)
+    if not ex:
+        return False
+    argv = []
+    for tok in shlex.split(ex):
+        if tok in ("%u", "%U", "%f", "%F"):
+            argv.append(target)
+        elif re.fullmatch(r"%[a-zA-Z]", tok):
+            continue
+        else:
+            argv.append(tok)
+    if target not in argv:
+        argv.append(target)
+    launch(argv)
+
+
+def browser(url):
+    for b in ("/usr/bin/starx-browser", "/usr/bin/firefox"):
+        if os.path.exists(b):
+            launch([b, url])
+    print("xdg-open: no browser found", file=sys.stderr)
+    sys.exit(3)
+
+
+def main():
+    args = [a for a in sys.argv[1:] if not a.startswith("--")]
+    if not args:
+        print("usage: xdg-open URL|FILE", file=sys.stderr)
+        sys.exit(1)
+    target = args[0]
+    scheme = urllib.parse.urlparse(target).scheme.lower()
+    if len(scheme) > 1:                                   # a URL (a single letter would be a Windows drive)
+        d = default_for("x-scheme-handler/" + scheme)
+        if d:
+            run_desktop(d, target)
+        if scheme in ("http", "https", "ftp", "file", "about"):
+            browser(target)
+        print("xdg-open: nothing is registered to open %s: links" % scheme, file=sys.stderr)
+        sys.exit(3)
+    path = os.path.abspath(os.path.expanduser(target))
+    if not os.path.exists(path):
+        print("xdg-open: %s does not exist" % target, file=sys.stderr)
+        sys.exit(2)
+    if os.path.isdir(path):
+        for fm in (HOME + "/.local/prefix/usr/bin/pcmanfm", "/usr/bin/pcmanfm"):
+            if os.path.exists(fm):
+                launch([fm, path])
+        print("xdg-open: no file manager found", file=sys.stderr)
+        sys.exit(3)
+    if os.path.splitext(path)[1].lower() in (".html", ".htm", ".xhtml", ".pdf", ".txt", ".png", ".jpg", ".jpeg", ".gif", ".svg", ".webp", ".md"):
+        browser("file://" + urllib.parse.quote(path))
+    print("xdg-open: no app is set up to open %s" % target, file=sys.stderr)
+    sys.exit(3)
+
+
+main()
+'''
+
+
+def ensure_xdg_open():
+    """Apps open links with xdg-open; a minimal Starx image has none. Put ours in ~/.local/bin unless a real one exists."""
+    mine = BIN + "/xdg-open"
+    for d in os.environ.get("PATH", "").split(":") + ["/usr/bin", "/usr/local/bin"]:
+        p = os.path.join(d, "xdg-open")
+        if d and os.path.exists(p) and os.path.realpath(p) != os.path.realpath(mine):
+            return
+    if os.path.exists(mine) and open(mine).read() == XDG_OPEN:
+        return
+    write_file(mine, XDG_OPEN, 0o755)
+    say("  put an xdg-open in ~/.local/bin (links in apps open the Starx browser; claude:// links come back to Claude)")
+
+
+# ---------------------------------------------------------------- Claude Desktop
+
+NSS_SET = ["libnss3.so", "libnssutil3.so", "libsmime3.so", "libssl3.so", "libnspr4.so", "libplc4.so", "libplds4.so",
+           "libsoftokn3.so", "libfreeblpriv3.so", "libmozsqlite3.so", "libnssckbi.so"]
+
+DESKTOP_LAUNCHER = '''#!/bin/sh
+# Written by starx-app: runs Claude Desktop from ~/.local/opt/claude-desktop inside the Starx session.
+A="$HOME/.local/opt/claude-desktop"
+export PATH="$HOME/.local/bin:$PATH"
+export LD_LIBRARY_PATH="$A/libs${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+export WAYLAND_DISPLAY="${WAYLAND_DISPLAY:-starx-1}"
+export DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-unix:path=$XDG_RUNTIME_DIR/bus}"
+export ELECTRON_OZONE_PLATFORM_HINT=wayland
+# no graphics card in this machine: draw in software
+exec "$A/usr/lib/claude-desktop/claude-desktop" --ozone-platform=wayland --disable-gpu "$@"
+'''
+
+
+def desktop_latest():
+    arch = deb_arch()
+    text = get("%s/claude-desktop/apt/stable/dists/stable/main/binary-%s/Packages" % (SITE, arch)).decode("utf-8", "replace")
+    best = None
+    for f in packages(text):
+        if f.get("Package") == "claude-desktop" and f.get("Architecture") == arch and (best is None or vkey(f["Version"]) > vkey(best["Version"])):
+            best = f
+    if not best:
+        die("Anthropic's package index has no claude-desktop for " + arch)
+    return best
+
+
+def missing_libs(binary, extra):
+    env = dict(os.environ)
+    env["LD_LIBRARY_PATH"] = ":".join(extra + ([env["LD_LIBRARY_PATH"]] if env.get("LD_LIBRARY_PATH") else []))
+    out = subprocess.run(["ldd", binary], capture_output=True, text=True, env=env).stdout
+    return re.findall(r"^\s*(\S+) => not found", out, re.M)
+
+
+def install_claude_desktop():
+    f = desktop_latest()
+    ver, size, sha = f["Version"], int(f["Size"]), f["SHA256"].lower()
+    st = load_state().get("claude-desktop")
+    say("Claude Desktop %s (newest in Anthropic's apt repository)%s" % (ver, "; installed: " + st["version"] if st else ""))
+    need_space(size * 4)
+    deb = "%s/claude-desktop_%s_%s.deb" % (CACHE, ver, deb_arch())
+    download("%s/claude-desktop/apt/stable/%s" % (SITE, f["Filename"]), deb, sha, size)
+    say("  unpacking (no root needed)...")
+    new, final = OPT + "/claude-desktop.new", OPT + "/claude-desktop"
+    shutil.rmtree(new, ignore_errors=True)
+    os.makedirs(new)
+    r = subprocess.run(["dpkg-deb", "-x", deb, new], capture_output=True, text=True)
+    if r.returncode != 0:
+        shutil.rmtree(new, ignore_errors=True)
+        die("dpkg-deb could not unpack it: " + (r.stderr.strip() or r.stdout.strip()))
+    app = new + "/usr/lib/claude-desktop"
+    binary = app + "/claude-desktop"
+    if not os.path.exists(binary):
+        shutil.rmtree(new, ignore_errors=True)
+        die("the package has no usr/lib/claude-desktop/claude-desktop; it has changed shape, so starx-app will not guess")
+    # libraries: whatever the system lacks (the minimal images have no libnss3) comes from the copies Firefox ships beside itself
+    libs = new + "/libs"
+    os.makedirs(libs)
+    miss = missing_libs(binary, [])
+    if miss:
+        for src in ("/opt/firefox", OPT + "/firefox"):
+            if os.path.exists(src + "/libnss3.so"):
+                for n in NSS_SET:
+                    if os.path.exists(src + "/" + n):
+                        shutil.copy2(src + "/" + n, libs + "/" + n)
+                say("  borrowed the NSS libraries (%s) from Firefox in %s" % (", ".join(sorted(set(miss))), src))
+                break
+        miss = missing_libs(binary, [libs])
+    if miss:
+        say("  WARNING: these libraries are still missing, the app will not start: " + ", ".join(sorted(set(miss))))
+    open(new + "/.starx-app-version", "w").write(ver + "\n")
+    shutil.rmtree(final + ".old", ignore_errors=True)
+    if os.path.exists(final):
+        os.rename(final, final + ".old")
+    os.rename(new, final)
+    shutil.rmtree(final + ".old", ignore_errors=True)
+    # launcher, menu entry, claude:// links, xdg-open
+    write_file(BIN + "/claude-desktop", DESKTOP_LAUNCHER, 0o755)
+    icon = ""
+    best_px = 0
+    for root, _, files in os.walk(final + "/usr/share/icons"):
+        for n in files:
+            if n.endswith(".png") and "claude" in n.lower():
+                m = re.search(r"(\d+)x\d+", root)
+                px = int(m.group(1)) if m else 0
+                if px <= 512 and px >= best_px:
+                    best_px, icon = px, os.path.join(root, n)
+    entry = ("[Desktop Entry]\nType=Application\nName=Claude\nComment=Claude, the desktop app (Anthropic)\n"
+             "Exec=%s/claude-desktop %%U\n%sTerminal=false\nCategories=Network;Chat;\nMimeType=x-scheme-handler/claude;\nStartupWMClass=Claude\n"
+             % (BIN, ("Icon=%s\n" % icon) if icon else ""))
+    write_file(APPS + "/com.anthropic.Claude.desktop", entry)
+    set_default_handler("x-scheme-handler/claude", "com.anthropic.Claude.desktop")
+    write_mimeinfo_cache()
+    ensure_xdg_open()
+    ensure_path_lines()
+    s = load_state()
+    s["claude-desktop"] = {"version": ver, "installed": time.strftime("%Y-%m-%d %H:%M:%S"), "launcher": BIN + "/claude-desktop"}
+    save_state(s)
+    say("Claude Desktop %s is installed: start it from the start menu (Claude) or run: claude-desktop" % ver)
+    say("Sign in inside the app yourself; this tool never asks for or sees your login.")
+
+
+def remove_claude_desktop():
+    shutil.rmtree(OPT + "/claude-desktop", ignore_errors=True)
+    for p in (BIN + "/claude-desktop", APPS + "/com.anthropic.Claude.desktop"):
+        try:
+            os.remove(p)
+        except OSError:
+            pass
+    drop_default_handler("x-scheme-handler/claude", "com.anthropic.Claude.desktop")
+    write_mimeinfo_cache()
+
+
+# ---------------------------------------------------------------- Claude Code
+
+def code_latest():
+    ver = get(SITE + "/claude-code-releases/latest").decode().strip()
+    if not re.fullmatch(r"\d+\.\d+\.\d+", ver):
+        die("unexpected answer from the release host: %r" % ver[:60])
+    man = json.loads(get("%s/claude-code-releases/%s/manifest.json" % (SITE, ver)))
+    p = man["platforms"][claude_platform()]
+    return ver, p["checksum"].lower(), int(p["size"])
+
+
+def install_claude_code():
+    ver, sha, size = code_latest()
+    st = load_state().get("claude-code")
+    say("Claude Code %s (the latest release)%s" % (ver, "; installed: " + st["version"] if st else ""))
+    need_space(size * 2)
+    dest = "%s/.local/share/claude/versions/%s" % (HOME, ver)
+    download("%s/claude-code-releases/%s/%s/claude" % (SITE, ver, claude_platform()), dest, sha, size)
+    os.chmod(dest, 0o755)
+    os.makedirs(BIN, exist_ok=True)
+    link = BIN + "/claude"
+    if os.path.lexists(link):
+        os.remove(link)
+    os.symlink(dest, link)
+    entry = ("[Desktop Entry]\nType=Application\nName=Claude Code\nComment=Claude Code in a terminal (Anthropic)\n"
+             "Exec=%s/claude\nTerminal=true\nCategories=Development;ConsoleOnly;\n" % BIN)
+    write_file(APPS + "/claude-code.desktop", entry)
+    ensure_path_lines()
+    s = load_state()
+    s["claude-code"] = {"version": ver, "installed": time.strftime("%Y-%m-%d %H:%M:%S"), "launcher": link}
+    save_state(s)
+    say("Claude Code %s is installed: open a terminal and run: claude   (sign in there yourself)" % ver)
+
+
+def remove_claude_code():
+    for p in (BIN + "/claude", APPS + "/claude-code.desktop"):
+        try:
+            os.remove(p)
+        except OSError:
+            pass
+    shutil.rmtree(HOME + "/.local/share/claude", ignore_errors=True)
+
+
+# ---------------------------------------------------------------- commands
+
+RECIPES = {
+    "claude-desktop": ("Claude, the desktop app (Anthropic's official Linux build, Electron)", install_claude_desktop, remove_claude_desktop, lambda: desktop_latest()["Version"]),
+    "claude-code": ("Claude Code, in a terminal (Anthropic's native build)", install_claude_code, remove_claude_code, lambda: code_latest()[0]),
+}
+
+
+def cmd_list(check):
+    st = load_state()
+    say("apps starx-app can install:")
+    for name, (desc, _, _, latest) in RECIPES.items():
+        have = st.get(name, {}).get("version")
+        line = "  %-15s %s" % (name, desc)
+        if have:
+            line += "  [installed %s]" % have
+        if check:
+            try:
+                line += "  [newest %s]" % latest()
+            except SystemExit:
+                line += "  [newest: could not check]"
+        say(line)
+
+
+def ensure_menu_entry():
+    """An 'Install apps' entry in the start menu (unless the image ships one): it opens this tool's chooser in a terminal."""
+    if os.path.exists("/usr/share/applications/starx-app.desktop") or os.path.exists(APPS + "/starx-app.desktop"):
+        return
+    me = os.path.abspath(sys.argv[0])
+    write_file(APPS + "/starx-app.desktop",
+               "[Desktop Entry]\nType=Application\nName=Install apps\nComment=Download and install apps into your home folder\n"
+               "Exec=%s\nTerminal=true\nCategories=System;\n" % me)
+
+
+def interactive():
+    """What the 'Install apps' menu entry runs: a numbered list in a terminal."""
+    names = list(RECIPES)
+    while True:
+        st = load_state()
+        say("\nInstall apps - downloads go into your home folder, no root needed\n")
+        for i, n in enumerate(names, 1):
+            have = st.get(n, {}).get("version")
+            say("  %d. %-15s %s%s" % (i, n, RECIPES[n][0], ("   [installed " + have + "]") if have else ""))
+        say("\nType a number to install it (or update it), r and a number to remove it (r1), q to quit.")
+        try:
+            ans = input("> ").strip().lower()
+        except EOFError:
+            return
+        if ans in ("", "q", "quit", "exit"):
+            return
+        remove = ans.startswith("r")
+        num = ans[1:].strip() if remove else ans
+        if not num.isdigit() or not 1 <= int(num) <= len(names):
+            say("that is not one of the choices")
+            continue
+        name = names[int(num) - 1]
+        try:
+            if remove:
+                RECIPES[name][2]()
+                s = load_state()
+                s.pop(name, None)
+                save_state(s)
+                say(name + " removed")
+            else:
+                RECIPES[name][1]()
+        except SystemExit:
+            pass                                    # die() has already said what went wrong
+        except Exception as e:  # noqa: BLE001
+            say("starx-app: %s failed: %s" % (name, e))
+
+
+def main():
+    a = sys.argv[1:]
+    if os.geteuid() == 0:
+        say("note: running as root, so everything goes under /root; run it as your own user to install for your desktop")
+    if "--menu" in a or (not a and sys.stdin.isatty()):
+        ensure_menu_entry()
+        interactive()
+        return
+    if not a or a[0] in ("-h", "--help", "help"):
+        say(__doc__ if __doc__ else open(__file__).read().split("\n\n")[0])
+        sys.exit(0)
+    cmd = a[0]
+    ensure_menu_entry()
+    if cmd == "list":
+        cmd_list("--check" in a)
+    elif cmd in ("install", "update"):
+        if len(a) < 2 or a[1] not in RECIPES:
+            die("install what? one of: " + ", ".join(RECIPES))
+        RECIPES[a[1]][1]()
+    elif cmd == "remove":
+        if len(a) < 2 or a[1] not in RECIPES:
+            die("remove what? one of: " + ", ".join(RECIPES))
+        RECIPES[a[1]][2]()
+        s = load_state()
+        s.pop(a[1], None)
+        save_state(s)
+        say(a[1] + " removed")
+    else:
+        die("unknown command %r (list, install, update, remove)" % cmd, 2)
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,29 @@
+# The clock in the host's time zone: /usr/sbin/starx-tz reads starx.tz= (or
+# starx.tzoffset=) off the kernel command line, which orbitvm writes, and points
+# /etc/localtime at it. See that script for when it leaves the zone alone.
+#
+# Before sysinit.target, so it is done before anything starts that reads the
+# zone once and keeps it: glibc settles a process's zone on its first
+# localtime() call, and the shell's clock is one of those. It runs after
+# local-fs.target because it writes /etc and /var/lib.
+#
+# Only when orbitvm (or anything else) put a zone on the command line. A real
+# machine booted without one keeps whatever zone it has.
+
+[Unit]
+Description=Clock in the host's time zone
+DefaultDependencies=no
+After=local-fs.target
+Before=sysinit.target systemd-timedated.service starx.service shutdown.target
+Conflicts=shutdown.target
+ConditionKernelCommandLine=|starx.tz
+ConditionKernelCommandLine=|starx.tzoffset
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/sbin/starx-tz
+StandardOutput=journal
+
+[Install]
+WantedBy=sysinit.target

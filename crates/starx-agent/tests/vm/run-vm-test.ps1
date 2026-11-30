@@ -12,6 +12,8 @@ param(
     [int] $Timeout = 120
 )
 $ErrorActionPreference = 'Stop'
+# Fresh file names per run: files of an earlier run were seen to stay unwritable.
+$stamp = Get-Date -Format 'HHmmss'
 $orbit = 'C:\Users\Stormblazer\Documents\Projects\OrbitPC'
 $run = Join-Path $orbit 'run\starx-agent'
 $dotnet = Join-Path $env:USERPROFILE '.dotnet\dotnet.exe'
@@ -20,13 +22,13 @@ New-Item -ItemType Directory -Force $run | Out-Null
 Copy-Item (Join-Path $orbit 'out\*') $run -Recurse -Force
 $wslRun = '/mnt/c/Users/Stormblazer/Documents/Projects/OrbitPC/run/starx-agent'
 $agent = '/mnt/c/Users/Stormblazer/Documents/Projects/OrbitPC/guest/lite/bin/starx-agent'
-wsl -d Ubuntu -- python3 /mnt/c/Users/Stormblazer/Documents/Projects/Starx/crates/starx-agent/tests/vm/make-initramfs.py $agent "$wslRun/agent-test.img" | Out-Host
+wsl -d Ubuntu -- python3 /mnt/c/Users/Stormblazer/Documents/Projects/Starx/crates/starx-agent/tests/vm/make-initramfs.py $agent "$wslRun/agent-test-$stamp.img" | Out-Host
 
 $kernel = Join-Path $orbit 'guest\lite\vmlinuz'
 $cmdline = "console=ttyS0,115200 acpi=off nolapic noapic pci=conf1 no_timer_check io_delay=none loglevel=4 starx.agent.test=$Mode starx.desktops=Ace,Nova"
-$out = Join-Path $run "vm-$Mode.out.txt"
-$err = Join-Path $run "vm-$Mode.err.txt"
-$args = @('orbitvm.dll', 'boot', '--kernel', $kernel, '--initrd', (Join-Path $run 'agent-test.img'),
+$out = Join-Path $run "vm-$Mode-$stamp.out.txt"
+$err = Join-Path $run "vm-$Mode-$stamp.err.txt"
+$args = @('orbitvm.dll', 'boot', '--kernel', $kernel, '--initrd', (Join-Path $run "agent-test-$stamp.img"),
           '--cmdline', "`"$cmdline`"", '--ram', '1024', '--timeout', "$Timeout", '--name', 'agenttest',
           '--proxy-allow-loopback')
 $p = Start-Process -FilePath $dotnet -ArgumentList $args -WorkingDirectory $run -WindowStyle Hidden `
@@ -36,11 +38,14 @@ if ($Mode -eq 'selftest') {
     $null = $p.WaitForExit(($Timeout + 30) * 1000)
     Get-Content $out | Select-String -Pattern 'PASS|FAIL|SELFTEST|starx-agent' | ForEach-Object { $_.Line }
     "orbitvm exit code: $($p.ExitCode)  (80 = passed, 70 = failed)"
+    wsl -d Ubuntu -- rm -f "$wslRun/agent-test-$stamp.img"
     exit 0
 }
 # link mode: wait for the guest agent, then drive it through the control pipe.
+$reqn = 0
 function Ctl([string] $json) {
-    $f = Join-Path $run 'req.json'
+    $script:reqn++
+    $f = Join-Path $run "req-$stamp-$($script:reqn).json"
     [System.IO.File]::WriteAllText($f, $json)
     $o = & $dotnet (Join-Path $run 'orbitvm.dll') ctl --name agenttest "@$f" 2>&1
     return ($o -join "`n")
@@ -92,3 +97,5 @@ $null = $p.WaitForExit(30000)
 if (-not $p.HasExited) { Stop-Process -Id $p.Id -Force; "orbitvm did not exit; stopped" }
 "orbitvm exit code: $($p.ExitCode)"
 Get-Content $out | Select-String -Pattern 'starx-agent' | Select-Object -Last 15 | ForEach-Object { $_.Line }
+Get-Content $err | Select-String -Pattern 'proxy opened' | ForEach-Object { "orbitvm says: " + $_.Line.Trim() }
+wsl -d Ubuntu -- rm -f "$wslRun/agent-test-$stamp.img"

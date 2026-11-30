@@ -1,0 +1,3 @@
+#!/bin/sh
+# The bar's Browser icon runs this first: Orbit's Firefox (own profile, Marionette), never a bare /opt/firefox/firefox.
+exec /usr/bin/firefox "$@"

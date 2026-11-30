@@ -1,0 +1,96 @@
+# captured 2026-10-07 22:17 on the WSL2 VM of the development PC (Ubuntu, 24 GB, no DRM device: the GPU is reached through /dev/dxg, not a card node)
+# starx-pool capture: the files the pool read, and what they said
+@file /proc/meminfo
+MemTotal:       24735960 kB
+MemFree:        23865992 kB
+MemAvailable:   24076144 kB
+Buffers:           54792 kB
+Cached:           393784 kB
+SwapCached:            0 kB
+Active:           105508 kB
+Inactive:         450664 kB
+Active(anon):       2920 kB
+Inactive(anon):   108296 kB
+Active(file):     102588 kB
+Inactive(file):   342368 kB
+Unevictable:           0 kB
+Mlocked:               0 kB
+SwapTotal:       7340032 kB
+SwapFree:        7340032 kB
+Dirty:              6708 kB
+Writeback:             0 kB
+AnonPages:        107720 kB
+Mapped:           149140 kB
+Shmem:              3596 kB
+KReclaimable:      21176 kB
+Slab:              71400 kB
+SReclaimable:      21176 kB
+SUnreclaim:        50224 kB
+KernelStack:        4356 kB
+PageTables:         4688 kB
+SecPageTables:         0 kB
+NFS_Unstable:          0 kB
+Bounce:                0 kB
+WritebackTmp:          0 kB
+CommitLimit:    19708012 kB
+Committed_AS:     626740 kB
+VmallocTotal:   34359738367 kB
+VmallocUsed:       30216 kB
+VmallocChunk:          0 kB
+Percpu:             3360 kB
+HardwareCorrupted:     0 kB
+AnonHugePages:         0 kB
+ShmemHugePages:        0 kB
+ShmemPmdMapped:        0 kB
+FileHugePages:         0 kB
+FilePmdMapped:         0 kB
+Unaccepted:            0 kB
+HugePages_Total:       0
+HugePages_Free:        0
+HugePages_Rsvd:        0
+HugePages_Surp:        0
+Hugepagesize:       2048 kB
+Hugetlb:               0 kB
+DirectMap4k:       64512 kB
+DirectMap2M:     5304320 kB
+DirectMap1G:    29360128 kB
+@end
+@file /proc/self/cgroup
+0::/init.scope
+@end
+@file /sys/fs/cgroup/init.scope/memory.max
+max
+@end
+@list /sys/block
+loop0
+loop1
+loop2
+loop3
+loop4
+loop5
+loop6
+loop7
+ram0
+ram1
+ram10
+ram11
+ram12
+ram13
+ram14
+ram15
+ram2
+ram3
+ram4
+ram5
+ram6
+ram7
+ram8
+ram9
+sda
+sdb
+sdc
+sdd
+@end
+@list /sys/class/drm
+version
+@end

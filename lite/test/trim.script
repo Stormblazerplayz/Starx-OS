@@ -1,0 +1,6 @@
+E:root@orbit:~#
+S:echo TR''A; findmnt -no SOURCE,FSTYPE /data; dd if=/dev/urandom of=/home/orbit/big bs=1M count=300 status=none; sync; rm /home/orbit/big; sync; df -m /data | tail -1; echo TR''B\n
+E:TRB
+S:sleep 130; echo TR''C; cat /var/log/starx-lite/trim.log 2>&1; echo TR''D\n
+E:TRD
+S:poweroff\n

@@ -1,0 +1,95 @@
+# The language model behind the assistant panel, on loopback.
+#
+# Starx runs its own model on the machine rather than calling out to somebody
+# else's over a network, which is the whole point of it being part of the OS.
+# The desktop side of this already existed: crates/starx-shell/src/assistant.rs
+# streams from an HTTP endpoint and speaks either the Ollama or the
+# OpenAI-compatible shape. This is the other half -- a server that binds
+# loopback and speaks one of them -- and it needed no change to the shell.
+
+[Unit]
+Description=Starx language model
+# No Documentation= line, on purpose. There is no man page for starx-infer on
+# this image -- only the binary. A pointer to documentation that is not there
+# is worse than none: `systemctl status` prints it, and the person who follows
+# it learns nothing except that the unit lied to them. `starx-infer --help`
+# is real and is what the binary itself will tell you.
+
+# After the desktop, deliberately, and not before it.
+#
+# Boot is budgeted: it took a long time to get from 21s to 14s, and loading a
+# model is the sort of thing that quietly gives some of that back. Ordering
+# this behind starx.service means the desktop is drawn and usable while the
+# weights are still being read, and the assistant panel is not something
+# anybody reaches for in the first second of a session.
+After=starx.service
+Wants=starx.service
+
+[Service]
+Type=simple
+
+# 127.0.0.1, and that is not a default worth changing. There is no TLS here
+# and no authentication, because both ends are the same machine; the moment
+# this binds anything else, neither of those is true any more.
+#
+# --no-webui because the panel is the interface. The server's own browser UI
+# is a second one nobody asked for, on a port that should be answering one
+# kind of request.
+#
+# starx-infer is Starx's own runtime -- a GGUF reader, the quantised
+# arithmetic, the llama forward pass, the tokeniser and enough HTTP to answer
+# the panel. It replaced llama-server, which meant shipping a third-party
+# runtime, its shared libraries and its CPU backends inside the image in order
+# to run our own model.
+#
+# The flags are llama-server's on purpose, so this line did not have to
+# change in shape and neither did anything reading the port.
+#
+# It is a plain binary in /usr/bin. llama-server could not be: ggml opens its
+# CPU kernels from the directory beside the executable, so it had to live in
+# /usr/lib/starx among its libraries. See build-iso.sh for what that cost.
+# 512 tokens of cache is 10 MB on tiny12.gguf; 2048 was 40 MB, reserved
+# whether or not the question was short. 96 tokens is a short answer. This
+# model is a base model and does not know an answer has ended, so a longer
+# cap is how a loop fills the guest.
+ExecStart=/usr/bin/starx-infer \
+    --model /usr/share/starx/models/tiny12.gguf \
+    --host 127.0.0.1 --port 8080 \
+    --ctx-size 512 --predict 96 --n-gpu-layers 0 \
+    --no-webui
+
+# The desktop wins.
+#
+# The compositor has to keep drawing while an answer is being generated: a slow
+# answer is a nuisance, a desktop that stops repainting while you wait for one
+# is a fault. What protects it is the nice value and the CPU weight below, not
+# a thread count -- on a two-CPU guest there is no core to leave free, and the
+# desktop keeps its share anyway because this is scheduled behind it.
+#
+# So there is no `--threads` here and starx-infer counts the machine itself:
+# every CPU, up to four. It used to say two, from when more threads made it
+# *slower* -- the split spawned OS threads per product, and four threads ran at
+# a quarter the speed of one. That is fixed (the pool in `crates/starx-infer`),
+# four threads are now 2.4x one, and the flag would only cap a machine that has
+# the cores. The two-CPU guest this usually runs on still gets two.
+Nice=10
+CPUWeight=20
+
+# Not root. It reads one file and answers one socket.
+User=starx
+Group=starx
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=read-only
+PrivateTmp=yes
+# The model is the only thing it needs, and it needs it read-only.
+ReadOnlyPaths=/usr/share/starx/models
+
+Restart=on-failure
+RestartSec=5
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=starx-model
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,13 @@
+[package]
+name = "starx-update"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Starx live updates: signed bundles, applied to a running system without a restart or a pause. Verifies Ed25519 signatures itself (no third-party crypto)."
+
+[dependencies]
+libc = "0.2"
+
+[[bin]]
+name = "starx-update"
+path = "src/main.rs"

@@ -1,0 +1,4 @@
+E:root@orbit:~#
+S:sleep 25; echo TM''A; findmnt -no SOURCE,FSTYPE /data; cat /var/log/starx-lite/trim.log 2>&1; echo TM''B\n
+E:TMB
+S:poweroff\n

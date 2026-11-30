@@ -91,7 +91,33 @@ user_pref("browser.safebrowsing.provider.google4.updateURL", "");
 user_pref("browser.safebrowsing.provider.google.updateURL", "");
 user_pref("browser.safebrowsing.provider.mozilla.updateURL", "");
 user_pref("extensions.blocklist.enabled", false);
-user_pref("services.settings.server", "");
+// Firefox's background services, measured on Starx Lite with a recording
+// proxy (lite/test/netquiet.script) before these were set: in 150 s of
+// sitting on its first-run page it tried firefox.settings.services.mozilla.com
+// 110 times, update.googleapis.com 10 times (media plugin updates) and
+// push.services.mozilla.com 6 times. An empty services.settings.server is not
+// "off" -- it is a broken URL that is retried -- so it gets the inert data:
+// URL Firefox's own automation uses.
+user_pref("services.settings.server", "data:,#remote-settings-dummy/v1");
+user_pref("services.settings.loglevel", "off");
+user_pref("dom.push.connection.enabled", false);
+user_pref("dom.push.serverURL", "");
+user_pref("media.gmp-manager.updateEnabled", false);
+user_pref("media.gmp-manager.chromium-update-url", "");
+user_pref("browser.topsites.contile.enabled", false);
+user_pref("browser.urlbar.merino.endpointURL", "");
+user_pref("browser.urlbar.merino.ohttpConfigURL", "");
+user_pref("browser.urlbar.merino.ohttpRelayURL", "");
+user_pref("security.certerrors.mitm.priming.enabled", false);
+user_pref("extensions.getAddons.discovery.api_url", "data:, ");
+user_pref("geo.provider.network.url", "");
+user_pref("geo.wifi.scan", false);
+user_pref("network.sntp.pools", "");
+user_pref("signon.management.page.breach-alerts.enabled", false);
+user_pref("signon.management.page.vulnerable-passwords.enabled", false);
+user_pref("general.useragent.updates.enabled", false);
+user_pref("places.semanticHistory.featureGate", false);
+user_pref("browser.newtabpage.activity-stream.showSponsoredTopSites", false);
 user_pref("browser.region.update.enabled", false);
 user_pref("browser.region.network.url", "");
 user_pref("browser.search.update", false);
@@ -175,6 +201,9 @@ user_pref("browser.tabs.warnOnCloseOtherTabs", false);
 user_pref("browser.warnOnQuit", false);
 user_pref("browser.warnOnQuitShortcut", false);
 user_pref("browser.sessionstore.warnOnQuit", false);
+// The "Open previous tabs?" bar, from the second start on: it sat across the
+// top of the page the bots read. A negative count is Firefox's own "never".
+user_pref("browser.startup.couldRestoreSession.count", -1);
 user_pref("browser.download.useDownloadDir", true);
 user_pref("browser.download.always_ask_before_handling_new_types", false);
 user_pref("browser.download.manager.addToRecentDocs", false);

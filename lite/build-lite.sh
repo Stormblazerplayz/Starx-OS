@@ -38,6 +38,7 @@ START=$(date +%s)
 missing=""
 grep -q "fn desktop_names" "$REPO/crates/starx-compositor/src/main.rs" || missing="$missing compositor-main.patch"
 grep -q "fn check_scanout" "$REPO/crates/starx-compositor/src/drm.rs" || missing="$missing compositor-drm.patch"
+grep -q "fn clipboard_get" "$REPO/crates/starx-compositor/src/main.rs" || missing="$missing compositor-clipboard.patch"
 grep -q "fn island_wanted" "$REPO/crates/starx-shell/src/main.rs" || missing="$missing shell-main.patch"
 grep -q "fn with_desktop" "$REPO/crates/starx-shell/src/render.rs" || missing="$missing shell-render.patch"
 if [ -n "$missing" ]; then
@@ -68,7 +69,7 @@ else
     install -m755 "$CT/release/starx-shell" "$TREE/usr/bin/starx-shell"
     rm -f "$TREE/etc/sudoers.d/orbit"     # read-only (0440); replaced below
     cp -r --no-preserve=ownership "$HERE/rootfs/overlay/." "$TREE/"
-    chmod 0755 "$TREE/usr/bin/firefox"; chmod 0440 "$TREE/etc/sudoers.d/orbit"
+    chmod 0755 "$TREE/usr/bin/firefox" "$TREE/usr/bin/starx-browser"; chmod 0440 "$TREE/etc/sudoers.d/orbit"
     grep -q "enable-bracketed-paste" "$TREE/etc/inputrc" 2>/dev/null \
         || printf '\n# Starx Lite\nset enable-bracketed-paste off\n' >> "$TREE/etc/inputrc"
     AGENT_BIN="/mnt/c/Users/Stormblazer/Documents/Projects/OrbitPC/guest/lite/bin/starx-agent"
@@ -98,7 +99,7 @@ INFO="$OUT/build-info.txt"
     echo "(starx-compositor --drm + starx-shell), firefox (--marionette, port 2828), starx-agent."
     echo "Kernel command line it reads: starx.lite=1 starx.data=/dev/vdb starx.desktops=A,B,..."
     echo "  starx.tz=Area/City starx.zram=<MB> starx.shell=1 (root shell on ttyS0) starx.debug=1"
-    echo "  starx.nobrowser=1 starx.reset=system starx.anim=<x>"
+    echo "  starx.nobrowser=1 starx.noagent=1 starx.reset=system starx.anim=<x> starx.trim=<s> (0 = never)"
     echo
     echo "---- what the prune removed and why (lite/rootfs/prune.py) ----"
     grep -v '^removed: ' "$OUT/prune-report.txt" 2>/dev/null || true

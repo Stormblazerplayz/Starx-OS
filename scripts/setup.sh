@@ -17,7 +17,8 @@ sudo apt-get install -y --no-install-recommends \
     xz-utils cpio gzip wget curl ca-certificates \
     qemu-system-x86 busybox-static musl-tools \
     libwayland-dev libxkbcommon-dev libinput-dev libseat-dev libudev-dev libgbm-dev \
-    foot epiphany-browser nautilus gnome-text-editor gnome-calculator mpv
+    libwebkit2gtk-4.1-dev libgtk-3-dev \
+    foot nautilus gnome-text-editor gnome-calculator mpv
 
 say "Setting up Rust"
 if ! command -v rustup >/dev/null 2>&1; then
@@ -34,3 +35,5 @@ rustup target add x86_64-unknown-linux-musl
 
 say "Done"
 echo "Next:  ./scripts/build.sh"
+echo "Note: libwebkit2gtk-4.1-dev is installed for crates/starx-browser."
+echo "      Without sudo, use ./scripts/browser-deps.sh instead."

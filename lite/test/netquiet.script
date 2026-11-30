@@ -1,0 +1,8 @@
+E:root@orbit:~#
+S:python3 -c "import socket as S;s=S.socket();s.setsockopt(S.SOL_SOCKET,S.SO_REUSEADDR,1);s.bind(('127.0.0.1',3128));s.listen(64);f=open('/tmp/proxylog','a');[(lambda c:(f.write(c.recv(4096).split(bytes([13,10]))[0].decode('latin1')+chr(10)),f.flush(),c.close()))(s.accept()[0]) for _ in iter(int,1)]" & sleep 1; echo NQ''A\n
+E:NQA
+S:su orbit -s /bin/sh -c 'cd; XDG_RUNTIME_DIR=/run/user/1000 WAYLAND_DISPLAY=starx-1 DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus nohup /usr/bin/firefox >/tmp/ff.out 2>&1 &'; sleep 150; echo NQ''B\n
+E:NQB
+S:echo "== firefox processes: $(pgrep -c -f /opt/firefox/firefox-bin)"; pgrep -af /opt/firefox/firefox | cut -c1-90 | head -2; grep -c . /tmp/ff.out; echo "== what Firefox tried to reach:"; sort /tmp/proxylog | uniq -c; echo NQ''C\n
+E:NQC
+S:poweroff\n

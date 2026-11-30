@@ -1,0 +1,88 @@
+#!/bin/sh
+# starx-tz -- the clock in the host's time zone.
+#
+# orbitvm puts the host's zone on the kernel command line as starx.tz=<Area/City>,
+# and starx.tzoffset=<minutes east of UTC> beside it (the only one it sends when
+# it cannot name the zone). Lite's init reads them (crates/starx-init/src/lite.rs).
+# The systemd image had nothing reading them, so /etc/localtime stayed at the
+# image's Etc/UTC and the clock on the bar ran four hours ahead of the host it
+# was sitting on in New York. This is lite.rs's rule for that image.
+#
+# A zone somebody picked on this machine (Settings, or timedatectl set-timezone)
+# wins. The host's zone is written only over the image's own UTC, or over the
+# zone this script wrote last time, which /var/lib/starx/tz-from-host remembers.
+# So a laptop that travels keeps following its host, and a choice made in
+# Settings survives the next boot. The one choice it cannot tell apart is
+# picking UTC itself, which reads the same as never having picked.
+#
+# STARX_TZ_ROOT and STARX_TZ_CMDLINE point it at a test tree instead of the
+# machine (iso/test-starx-tz.sh). The link it writes is the machine's path
+# either way.
+set -u
+R=${STARX_TZ_ROOT:-}
+CMDLINE=${STARX_TZ_CMDLINE:-/proc/cmdline}
+
+tz=
+off=
+for a in $(cat "$CMDLINE"); do
+    case "$a" in
+        starx.tz=*) tz=${a#starx.tz=} ;;
+        starx.tzoffset=*) off=${a#starx.tzoffset=} ;;
+    esac
+done
+
+# A name under /usr/share/zoneinfo, and nothing that climbs out of it.
+ok() {
+    case "$1" in '' | /* | *..*) return 1 ;; esac
+    [ -f "$R/usr/share/zoneinfo/$1" ]
+}
+
+if ! ok "$tz"; then
+    tz=
+    # A whole number of hours has an Etc/GMT zone, whose sign is the POSIX one:
+    # the opposite of what people write (UTC-4 is Etc/GMT+4).
+    case "$off" in
+        '' | - | -*-* | *[!0-9-]* | ?*-*) ;;
+        *)
+            mag=${off#-}
+            if [ $((off % 60)) -eq 0 ] && [ "$mag" -le 840 ]; then
+                h=$((-off / 60))
+                if [ "$h" -eq 0 ]; then
+                    tz=UTC
+                elif [ "$h" -gt 0 ]; then
+                    tz="Etc/GMT+$h"
+                else
+                    tz="Etc/GMT$h"
+                fi
+                ok "$tz" || tz=
+            fi
+            ;;
+    esac
+fi
+if [ -z "$tz" ]; then
+    echo "starx-tz: no zone from the host on the command line; the clock keeps its zone"
+    exit 0
+fi
+
+now=$(readlink "$R/etc/localtime" 2>/dev/null || true)
+now=${now##*zoneinfo/}
+last=$(cat "$R/var/lib/starx/tz-from-host" 2>/dev/null || true)
+case "$now" in
+    '' | UTC | Etc/UTC | UCT | Etc/UCT | Universal | Etc/Universal | Zulu | Etc/Zulu) ;;
+    *)
+        if [ "$now" != "$last" ]; then
+            echo "starx-tz: the zone is $now, chosen on this machine; the host's $tz is not applied"
+            exit 0
+        fi
+        ;;
+esac
+
+if [ "$now" = "$tz" ] && [ "$last" = "$tz" ]; then
+    echo "starx-tz: already $tz"
+    exit 0
+fi
+ln -sfn "/usr/share/zoneinfo/$tz" "$R/etc/localtime"
+printf '%s\n' "$tz" > "$R/etc/timezone"
+mkdir -p "$R/var/lib/starx"
+printf '%s\n' "$tz" > "$R/var/lib/starx/tz-from-host"
+echo "starx-tz: ${now:-no zone} -> $tz, from the host"

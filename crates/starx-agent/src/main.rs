@@ -29,12 +29,23 @@ pub struct Config {
     /// The proxy reaches loopback addresses only (tests): `--offline`,
     /// STARX_AGENT_OFFLINE=1, or `starx.offline=1` on the kernel command line.
     pub offline: bool,
+    /// Only the web proxy runs: every control operation (exec, files, screen, input) is refused with an error. Starx Full runs this
+    /// way: the host gives it web access and must not have control of it. `--proxy-only`, STARX_AGENT_PROXY_ONLY=1, or
+    /// `starx.proxyonly=1` on the kernel command line.
+    pub proxy_only: bool,
 }
 
 /// `starx.offline=1` (or `starx.offline`) on the kernel command line.
 pub fn offline_from_cmdline() -> bool {
     std::fs::read_to_string("/proc/cmdline")
         .map(|c| c.split_whitespace().any(|w| w == "starx.offline" || w == "starx.offline=1"))
+        .unwrap_or(false)
+}
+
+/// `starx.proxyonly=1` (or `starx.proxyonly`) on the kernel command line.
+pub fn proxy_only_from_cmdline() -> bool {
+    std::fs::read_to_string("/proc/cmdline")
+        .map(|c| c.split_whitespace().any(|w| w == "starx.proxyonly" || w == "starx.proxyonly=1"))
         .unwrap_or(false)
 }
 
@@ -107,6 +118,9 @@ options:
   --offline              the proxy reaches loopback addresses only (tests;
                          also STARX_AGENT_OFFLINE=1 or starx.offline=1 on the
                          kernel command line)
+  --proxy-only           only the web proxy runs: every control operation is
+                         refused (Starx Full; also STARX_AGENT_PROXY_ONLY=1 or
+                         starx.proxyonly=1 on the kernel command line)
 ";
 
 fn main() {
@@ -122,6 +136,7 @@ fn main() {
         marionette_port: 2828,
         firefox: None,
         offline: offline_from_cmdline() || std::env::var("STARX_AGENT_OFFLINE").map(|v| v != "0").unwrap_or(false),
+        proxy_only: proxy_only_from_cmdline() || std::env::var("STARX_AGENT_PROXY_ONLY").map(|v| v != "0").unwrap_or(false),
     };
     let mut user = "orbit".to_string();
     let mut sub: Option<String> = None;
@@ -147,6 +162,7 @@ fn main() {
             }
             "--stdio" => mode = link::LinkMode::Stdio,
             "--offline" => cfg.offline = true,
+            "--proxy-only" => cfg.proxy_only = true,
             "--tcp" => {
                 mode = link::LinkMode::Tcp(port(need(i), "--tcp"));
                 i += 1;
@@ -227,10 +243,11 @@ fn main() {
     }
 
     log(&format!(
-        "starx-agent {} starting; requests run as {}{}",
+        "starx-agent {} starting; requests run as {}{}{}",
         env!("CARGO_PKG_VERSION"),
         ctx.ident.name(),
-        if ctx.cfg.offline { "; OFFLINE: the proxy reaches loopback addresses only" } else { "" }
+        if ctx.cfg.offline { "; OFFLINE: the proxy reaches loopback addresses only" } else { "" },
+        if ctx.cfg.proxy_only { "; PROXY ONLY: control operations are refused" } else { "" }
     ));
     if sys::is_root() {
         match sys::loopback_up() {

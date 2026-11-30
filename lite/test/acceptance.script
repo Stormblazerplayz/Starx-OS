@@ -1,0 +1,10 @@
+E:root@orbit:~#
+S:echo AC''0; cat /etc/os-release | head -2; uname -r; cat /run/starx-lite/boot; echo AC''1\n
+E:AC1
+S:sleep 60; echo AC''2; read c1 a b c d rest < /proc/stat; t1=$((a+b+c+d)); i1=$d; sleep 30; read c2 a b c d rest < /proc/stat; t2=$((a+b+c+d)); i2=$d; echo "cpu busy over 30 s: $(( 100 * ( (t2-t1) - (i2-i1) ) / (t2-t1) ))%"; cat /proc/loadavg; echo AC''3\n
+E:AC3
+S:free -m; swapon --show; for p in $(pgrep -f /opt/firefox) $(pgrep starx) $(pgrep -x seatd) $(pgrep dbus-daemon) $(pgrep systemd-udevd) 1; do echo "pss_kb=$(awk '/^Pss:/{print $2}' /proc/$p/smaps_rollup) $(cat /proc/$p/comm)"; done; echo AC''4\n
+E:AC4
+S:starxctl desktops workspace; ls -la /var/log/starx-lite/; df -h /data | tail -1; echo AC''5\n
+E:AC5
+S:poweroff\n

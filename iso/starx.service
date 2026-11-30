@@ -8,6 +8,8 @@
 [Unit]
 Description=Starx desktop
 After=systemd-user-sessions.service systemd-logind.service seatd.service dbus.service
+After=starx-user.service
+Requires=starx-user.service
 Wants=seatd.service
 Requires=dbus.service
 Conflicts=getty@tty1.service
@@ -24,11 +26,49 @@ Type=simple
 # a system service is not given one.
 ExecStart=/usr/bin/dbus-run-session -- /usr/bin/starx-compositor --drm
 
-# The Wayland socket and the shell's control socket both live here. A system
-# service is given no XDG_RUNTIME_DIR, so it has to be made and named.
+# Where the Wayland socket and the shell's control socket live.
+#
+# Both of these lines, and which one wins depends on something that changed
+# under them. A system service is given no XDG_RUNTIME_DIR, so this used to be
+# the only answer -- but PAMName=login opens a logind session, and once the
+# image had a working polkit and logind (which it did not until the packages
+# were configured at build time) pam_systemd supplies /run/user/1000 and that
+# is what the compositor actually uses. The pair below is the fallback for an
+# image where that is not true, and it has to keep working: it is the same
+# code path a build without root produces.
+#
+# Anything reading these sockets must therefore find them rather than assume
+# them. scripts/starxctl.py globs the directory and takes the newest.
 RuntimeDirectory=starx
 Environment=XDG_RUNTIME_DIR=/run/starx
 Environment=XKB_DEFAULT_LAYOUT=us
+# The web proxy (starx-link.service) for the desktop and everything it starts, as Lite's shells have it. This machine has no network
+# card: the host carries the traffic over the Orbit link, and the proxy only does that. Login shells get the same from profile.d.
+Environment=http_proxy=http://127.0.0.1:3128
+Environment=https_proxy=http://127.0.0.1:3128
+Environment=HTTP_PROXY=http://127.0.0.1:3128
+Environment=HTTPS_PROXY=http://127.0.0.1:3128
+Environment=no_proxy=localhost,127.0.0.1,::1
+Environment=NO_PROXY=localhost,127.0.0.1,::1
+# No STARX_ANIM here. Every duration in crates/starx-motion is tuned at 1.0, and
+# the STARX_ANIM=2.5 that stood on this line made every animation on this image
+# take two and a half times its design length. STARX_ANIM is the knob for
+# looking at a movement slowly, or 0 for reduce-motion; it is not a default.
+
+# Start in the home directory, because everything the desktop launches
+# inherits this one.
+#
+# Without it a system service starts in `/`, and that is where every program
+# opened from the bar then believes it is. pcmanfm with no argument opens the
+# working directory rather than the home directory -- so clicking Files gave
+# you a listing of `/`: twenty-odd entries called `bin`, `srv` and `lib64`.
+# That was reported as "the file explorer is ugly", and no amount of theming
+# it was ever going to be the answer. A terminal opened from the bar had the
+# same problem, less visibly.
+#
+# `~` is systemd's own spelling for "the home of the User= above", so this
+# does not hard-code /home/starx.
+WorkingDirectory=~
 
 # Own tty1 outright: without this the kernel keeps drawing the console over
 # whatever the compositor renders.
@@ -39,9 +79,68 @@ StandardError=journal
 TTYReset=yes
 TTYVHangup=yes
 TTYVTDisallocate=yes
+# Tagged, so its output can be found.
+#
+# PAMName below opens a logind session, and pam_systemd moves the process into
+# that session's own scope -- so everything the compositor writes is filed
+# under session-N.scope and `journalctl -u starx` shows none of it. The banner
+# has been telling people to run exactly that command when the desktop does
+# not come up. An identifier is independent of the cgroup: `journalctl -t
+# starx` finds the lines wherever the process ended up.
+SyslogIdentifier=starx
 UtmpIdentifier=tty1
 PAMName=login
-User=root
+
+# Not root. The desktop, and everything launched from it -- a file manager, a
+# web browser rendering whatever a page sends -- ran with the run of the
+# machine simply because that was the account the image had. PAMName=login
+# above opens the logind session that lets a normal user be granted the DRM
+# device and the input devices, so nothing here needs privilege.
+User=starx
+Group=starx
+
+# The memory budget, enforced by the kernel rather than hoped for.
+#
+# **These three lines do almost nothing on their own, and that is not a
+# mistake.** `PAMName=login` above opens a logind session, and pam_systemd
+# moves the compositor out of this unit's cgroup and into that session's own
+# scope -- `/user.slice/user-1000.slice/session-N.scope`. Measured on a booted
+# image: this unit's cgroup held 2 MB while the compositor sat in the session
+# scope using 212 MB, with `memory.high` reading `max`. A limit set only here
+# is a limit on an empty cgroup, and it looks completely correct in
+# `systemctl show`.
+#
+# So the number that binds is on `user-1000.slice`, written by build-iso.sh as
+# a drop-in, because that slice is the parent of every session scope and is
+# where the desktop actually lives. These stay as the second half of the
+# answer: they apply to anything that does *not* get moved, and they are where
+# a reader looks first.
+#
+# MemoryHigh, not MemoryMax, and the difference matters. `High` is a pressure
+# valve: cross it and the kernel reclaims hard from this cgroup and throttles
+# the allocator until it comes back down. `Max` is a wall: cross it and
+# something here is killed, and the something is usually the biggest process,
+# which is the compositor -- so a desktop that briefly wanted 151 MB would
+# vanish. A budget that turns a slow second into a black screen is not a
+# budget anybody would choose.
+#
+# MemoryMax is set as well, far enough above to be a runaway catch rather than
+# a ceiling: something that has reached 1 GB here is not having a busy moment,
+# it is leaking, and killing it restarts the desktop (Restart=on-failure) in a
+# few seconds instead of taking the machine down with it.
+#
+# MemorySwapMax=0 so "under the limit" means what it says. Without it the
+# kernel can meet the number by pushing the desktop to swap, which reads as
+# 150 MB and feels like a desktop that stutters every time you touch it.
+#
+# Measured before it was set: an idle session was 592 MB, of which 126 MB was
+# a language model loaded at boot for a panel nobody had opened, 80 MB was a
+# shared-memory pool that only ever grew, and 63 MB was Mesa's software
+# rasteriser. See README, "What it costs".
+MemoryHigh=256M
+MemoryMax=400M
+MemorySwapMax=0
+MemoryAccounting=yes
 
 # A crashed compositor should bring the desktop back rather than leave a black
 # screen, but not spin if it fails at startup.

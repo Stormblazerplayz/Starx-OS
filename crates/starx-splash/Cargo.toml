@@ -1,0 +1,18 @@
+[package]
+name = "starx-splash"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "The Starx boot, shutdown and restart animation: draws straight onto the screen from the first second, hands the screen to the desktop without a black gap."
+
+[dependencies]
+# Raw syscalls: signals, the clock, nice.
+libc = "0.2"
+# The picture. Software only: no GPU, no GL, nothing to initialise.
+tiny-skia = { version = "0.11", default-features = false, features = ["std", "simd"] }
+# The screen: a dumb buffer on the first display that has one.
+drm = "0.14"
+
+[[bin]]
+name = "starx-splash"
+path = "src/main.rs"

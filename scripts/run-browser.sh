@@ -1,4 +1,13 @@
 #!/usr/bin/env bash
+#
+# DEAD. starx-browser is no longer built or shipped — the image has Firefox,
+# and `crates/starx-browser` is excluded from the workspace. Nothing calls
+# this any more; `scripts/ui-test.sh` used to and now starts Firefox directly.
+#
+# Kept rather than deleted because the namespace trick below is the only
+# written-down way to run a WebKit program against an unpacked-not-installed
+# library tree, and that is worth more than the browser it was for.
+#
 # Run starx-browser on a machine where WebKit was unpacked rather than installed.
 #
 # WebKit runs its network, GPU and page work in separate processes and hard-codes
@@ -22,7 +31,12 @@ HELPERS="$PREFIX$SYSDIR/webkit2gtk-4.1"
 
 [ -x "$BIN" ] || { echo "no browser at $BIN — cargo build --release -p starx-browser" >&2; exit 1; }
 
-export LD_LIBRARY_PATH="$PREFIX$SYSDIR${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+# libproxy dlopens its backend by bare name, expecting it at the path it was
+# built for. Unpacked under a prefix it is somewhere else entirely, so name that
+# directory too -- otherwise every launch complains that it cannot load
+# libpxbackend-1.0.so. Only development is affected: on the installed system the
+# library sits where it expects to.
+export LD_LIBRARY_PATH="$PREFIX$SYSDIR:$PREFIX$SYSDIR/libproxy${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 export GDK_BACKEND=wayland
 
 # TLS is a GIO module, not part of glib. glib-networking ships libgiognutls.so,
@@ -40,17 +54,23 @@ if [ ! -d "$HELPERS" ]; then
 fi
 
 OVL=$(mktemp -d)
-trap 'rm -rf "$OVL"' EXIT
 mkdir -p "$OVL/upper" "$OVL/work"
 # A symlink rather than a copy: the helpers are 40 MB and this runs every launch.
 ln -s "$HELPERS" "$OVL/upper/webkit2gtk-4.1"
 
-exec unshare -r -m -- bash -c '
+# Not exec'd, and the inner shell does not exec the browser either: both
+# would skip the cleanup below, which is why every launch used to leave a
+# temporary directory behind for good.
+unshare -r -m -- bash -c '
     mount -t overlay overlay \
         -o "lowerdir=$1,upperdir=$2/upper,workdir=$2/work" "$1" || {
         echo "could not overlay $1" >&2
         exit 1
     }
     shift 2
-    exec "$@"
+    "$@"
 ' _ "$SYSDIR" "$OVL" "$BIN" "$@"
+rc=$?
+
+rm -rf "$OVL"
+exit $rc

@@ -20,8 +20,15 @@ export CARGO_TARGET_DIR="$LITE/target"
 mkdir -p "$OUT"
 
 echo "[init] cargo build -p starx-init (musl, static)"
-cargo build --release --offline -p starx-init --target x86_64-unknown-linux-musl \
-    --manifest-path "$REPO/Cargo.toml" 2>&1 | grep -vE "^\s+(Compiling|Finished|Running)" || true
+# A failed build must stop here: the old binary is still in the target dir,
+# and packing that would ship an init without the change being tested.
+LOG="$LITE/cargo-init.log"
+if ! cargo build --release --offline -p starx-init --target x86_64-unknown-linux-musl \
+    --manifest-path "$REPO/Cargo.toml" > "$LOG" 2>&1; then
+    grep -vE "^\s+(Compiling|Finished|Running)" "$LOG" >&2
+    echo "[init] starx-init did not build (log: $LOG)" >&2; exit 1
+fi
+grep -vE "^\s+(Compiling|Finished|Running)" "$LOG" || true
 BIN="$CARGO_TARGET_DIR/x86_64-unknown-linux-musl/release/starx-init"
 [ -x "$BIN" ] || { echo "[init] no binary at $BIN" >&2; exit 1; }
 if file "$BIN" | grep -q dynamic; then

@@ -1,0 +1,191 @@
+/* Starx: the GTK3 look of every application on the desktop.
+ *
+ * Loaded as GTK_THEME=Starx:dark. The built-in dark Adwaita is imported first, so every widget
+ * has sane defaults and anything this file does not mention behaves as before; what follows
+ * re-draws the surfaces in the colours the shell and the compositor already use.
+ *
+ * Tokens (the shell's own numbers, render.rs):
+ *   ink      #d2d8e8   text
+ *   muted    #8f99b3   secondary text            (168,176,200 in the shell, one step down)
+ *   mint     #34d399   accent                    (render.rs MINT)
+ *   sky      #38bdf8   second accent             (render.rs SKY)
+ *   chrome   #1a1d2a   title bar, menu, toolbar
+ *   ground   #151823   window
+ *   well     #11131d   where content lives (file view, sidebar)
+ *   rim      rgba(255,255,255,.07)
+ */
+@import url("resource:///org/gtk/libgtk/theme/Adwaita/gtk-contained-dark.css");
+
+/* The accent. Adwaita draws every checkbox, switch, selection and link in its blue by naming one colour; naming it again here,
+ * after the import, re-colours all of them at once (a named colour is looked up when a rule is used, not when it is read). */
+@define-color theme_selected_bg_color #1f8f6d;
+@define-color theme_selected_fg_color #ffffff;
+@define-color selected_bg_color #1f8f6d;
+@define-color selected_fg_color #ffffff;
+@define-color link_color #38bdf8;
+@define-color visited_link_color #a78bfa;
+
+* { font-family: "DejaVu Sans", sans-serif; }
+
+/* ------------------------------------------------------------ window and its title bar */
+window.background { background-color: #11131d; color: #d2d8e8; }
+dialog.background, messagedialog.background { background-color: #151823; }
+window.csd decoration {
+    border-radius: 14px;
+    border: 1px solid rgba(255, 255, 255, 0.09);
+    box-shadow: 0 10px 34px rgba(0, 0, 0, 0.55), 0 0 0 1px rgba(0, 0, 0, 0.35);
+}
+window.csd decoration:backdrop { box-shadow: 0 6px 22px rgba(0, 0, 0, 0.40), 0 0 0 1px rgba(0, 0, 0, 0.30); }
+.titlebar, headerbar {
+    background-image: none;
+    background-color: #1a1d2a;
+    border: none;
+    border-bottom: 1px solid rgba(255, 255, 255, 0.06);
+    border-radius: 14px 14px 0 0;
+    box-shadow: none;
+    min-height: 36px;
+    color: #c4cce0;
+}
+.titlebar:backdrop, headerbar:backdrop { background-color: #1a1d2a; color: #7d86a0; }
+.titlebar .title, headerbar .title { font-size: 10pt; font-weight: 600; letter-spacing: 0.2px; }
+.titlebar button.titlebutton, headerbar button.titlebutton {
+    background-image: none; background-color: rgba(255, 255, 255, 0.06); border: none; box-shadow: none;
+    border-radius: 999px; min-width: 22px; min-height: 22px; padding: 0; margin: 0 2px;
+    color: #c4cce0;
+}
+.titlebar button.titlebutton:hover, headerbar button.titlebutton:hover { background-color: rgba(248, 113, 113, 0.85); color: #fff; }
+
+/* ---------------------------------------------------------------------------- menu bar */
+menubar {
+    background-image: none; background-color: #1a1d2a; border: none; box-shadow: none; padding: 0 8px 2px 8px;
+    color: #9aa4bf; min-height: 0;
+}
+menubar > menuitem { padding: 4px 11px; margin: 0 1px; border-radius: 8px; color: #9aa4bf; }
+menubar > menuitem:hover { background-color: rgba(255, 255, 255, 0.08); color: #ffffff; }
+
+/* -------------------------------------------------------------------------------- menus */
+menu, .menu, .popup {
+    background-color: #1d2130; color: #d2d8e8; border: 1px solid rgba(255, 255, 255, 0.10);
+    border-radius: 12px; padding: 6px; box-shadow: 0 12px 30px rgba(0, 0, 0, 0.55);
+}
+menu menuitem, .menu menuitem { padding: 6px 12px; border-radius: 8px; min-height: 22px; color: #d2d8e8; }
+menu menuitem:hover, .menu menuitem:hover {
+    background-image: linear-gradient(135deg, rgba(52, 211, 153, 0.30), rgba(56, 189, 248, 0.30));
+    background-color: transparent; color: #ffffff;
+}
+menu menuitem:disabled { color: #5d667f; }
+menu separator, .menu separator { background-color: rgba(255, 255, 255, 0.08); margin: 5px 6px; min-height: 1px; }
+
+/* ---------------------------------------------------------------------------- tool bar */
+toolbar, .toolbar {
+    background-image: none; background-color: #1a1d2a; border: none; box-shadow: none; padding: 2px 8px 8px 8px;
+}
+toolbar button, .toolbar button {
+    background-image: none; background-color: transparent; border: none; box-shadow: none;
+    border-radius: 10px; padding: 5px 8px; color: #b9c2da; min-height: 24px; min-width: 24px;
+}
+toolbar button:hover, .toolbar button:hover { background-color: rgba(255, 255, 255, 0.08); color: #ffffff; }
+toolbar button:active, toolbar button:checked { background-color: rgba(52, 211, 153, 0.22); color: #ffffff; }
+toolbar button:disabled { color: #566079; }
+
+/* The breadcrumb (libfm's FmPathBar: a GtkRadioButton per folder, the last one checked): a pill each, the last one lit. */
+toolbar button.radio, toolitem button.radio {
+    background-image: none; background-color: rgba(255, 255, 255, 0.05); border: none; box-shadow: none;
+    border-radius: 999px; padding: 3px 13px; margin: 0 2px; min-height: 22px; color: #b9c2da;
+}
+toolbar button.radio:hover, toolitem button.radio:hover { background-color: rgba(255, 255, 255, 0.11); color: #ffffff; }
+toolbar button.radio:checked, toolitem button.radio:checked {
+    background-image: linear-gradient(135deg, rgba(52, 211, 153, 0.32), rgba(56, 189, 248, 0.32));
+    background-color: transparent; color: #ffffff; box-shadow: inset 0 0 0 1px rgba(52, 211, 153, 0.50);
+}
+/* the history drop-down is a flat toggle like its neighbours, not a pill */
+toolbar button.flat.toggle { background-color: transparent; border-radius: 10px; padding: 5px 4px; }
+toolbar button.flat.toggle:hover { background-color: rgba(255, 255, 255, 0.08); }
+
+/* ------------------------------------------------------------------------- the side bar */
+treeview.view, .sidebar, treeview.view:backdrop {
+    background-color: #11131d; color: #c4cce0; border: none;
+}
+treeview.view:hover { background-color: rgba(255, 255, 255, 0.05); }
+treeview.view:selected, treeview.view:selected:focus {
+    background-image: none; background-color: rgba(52, 211, 153, 0.30); color: #ffffff; border-radius: 0; box-shadow: none;
+}
+/* The places list gets the gradient and the accent bar. A detailed list is several cells wide, and a gradient (or a bar) is
+ * drawn again in each one, so that look is limited to the side pane and the list keeps one flat tint. */
+paned > box:first-child treeview.view:selected {
+    background-image: linear-gradient(90deg, rgba(52, 211, 153, 0.30), rgba(56, 189, 248, 0.24)); background-color: transparent;
+    box-shadow: inset 3px 0 0 #34d399;
+}
+treeview header button { background-image: none; background-color: #11131d; color: #8f99b3; border: none; border-radius: 0; box-shadow: none; padding: 8px 10px; font-weight: 600; }
+
+/* ----------------------------------------------------------------------- the file view
+ * pcmanfm's folder view is libfm's ExoIconView, whose CSS node is not "iconview": a selector on the class (.view) is the one
+ * that reaches it. The rule is general on purpose -- a selected row of any list, a selected word in a text field -- and the
+ * side bar, which has its own look, is more specific and wins. */
+.view { background-color: #11131d; color: #d2d8e8; }
+.view:selected, .view:selected:focus { background-image: none; background-color: #1f8f6d; color: #ffffff; border-radius: 6px; }
+.view:hover { background-color: rgba(255, 255, 255, 0.04); }
+rubberband, .rubberband { background-color: rgba(52, 211, 153, 0.18); border: 1px solid rgba(52, 211, 153, 0.70); border-radius: 4px; }
+
+/* -------------------------------------------------------------------------- status bar */
+statusbar { background-color: #1a1d2a; color: #8f99b3; font-size: 9pt; padding: 2px 8px; border-top: 1px solid rgba(255, 255, 255, 0.05); }
+statusbar frame > border, statusbar frame, statusbar label { border: none; box-shadow: none; background: transparent; }
+
+/* ------------------------------------------------------------------------- scroll bars */
+scrollbar { background-color: transparent; border: none; }
+scrollbar trough { background-color: transparent; border: none; }
+scrollbar slider { background-color: rgba(255, 255, 255, 0.20); border-radius: 999px; min-width: 7px; min-height: 7px; border: 2px solid transparent; }
+scrollbar slider:hover { background-color: rgba(52, 211, 153, 0.65); }
+
+/* ------------------------------------------------------------- buttons (dialogs; the tool bar's are above) */
+button {
+    background-image: none; background-color: rgba(255, 255, 255, 0.07); border: 1px solid rgba(255, 255, 255, 0.10);
+    border-radius: 10px; box-shadow: none; color: #d2d8e8; padding: 5px 16px; min-height: 24px;
+}
+button:hover { background-color: rgba(255, 255, 255, 0.12); }
+button:active, button:checked { background-color: rgba(52, 211, 153, 0.28); }
+button:disabled { color: #566079; background-color: rgba(255, 255, 255, 0.04); }
+button.suggested-action, button.default {
+    background-image: linear-gradient(135deg, rgba(52, 211, 153, 0.55), rgba(56, 189, 248, 0.55));
+    background-color: transparent; border-color: rgba(52, 211, 153, 0.60); color: #ffffff;
+}
+button.destructive-action { background-image: none; background-color: rgba(248, 113, 113, 0.35); border-color: rgba(248, 113, 113, 0.60); color: #ffffff; }
+/* the side pane's "Places" header is a button too; it should read as a heading */
+paned > box:first-child > button { background-color: transparent; border: none; border-radius: 0; padding: 6px 4px; color: #8f99b3; font-weight: 600; }
+paned > box:first-child > button:hover { background-color: rgba(255, 255, 255, 0.05); color: #ffffff; }
+
+/* ------------------------------------------------------------------- check boxes and radios
+ * Adwaita 3.24 draws these from PNG assets, which are blue, and says so in rules more specific than any plain selector
+ * (measured: `window check:checked` lost). Repeating a pseudo-class adds specificity without changing what matches, so
+ * the checked and hovered forms below repeat :checked and :hover enough to win. The colour is drawn, not named. */
+check, radio {
+    -gtk-icon-source: none; background-image: none; background-color: rgba(255, 255, 255, 0.07);
+    border: 1px solid rgba(255, 255, 255, 0.24); border-radius: 6px; min-width: 16px; min-height: 16px; box-shadow: none; color: #ffffff;
+}
+radio { border-radius: 999px; }
+check:hover:hover:hover, radio:hover:hover:hover { border-color: rgba(52, 211, 153, 0.70); }
+check:checked:checked:checked:checked, check:indeterminate:indeterminate:indeterminate {
+    -gtk-icon-source: -gtk-icontheme("object-select-symbolic"); background-image: none; background-color: #1f8f6d; border-color: #34d399;
+}
+radio:checked:checked:checked:checked {
+    -gtk-icon-source: -gtk-icontheme("media-record-symbolic"); background-image: none; background-color: #1f8f6d; border-color: #34d399;
+}
+check:disabled:disabled:disabled, radio:disabled:disabled:disabled { opacity: 0.5; }
+
+/* -------------------------------------------------- entries, panes, tooltips, separators */
+entry { background-color: #0e1018; color: #d2d8e8; border: 1px solid rgba(255, 255, 255, 0.10); border-radius: 10px; padding: 5px 10px; box-shadow: none; }
+entry:focus { border-color: #34d399; box-shadow: 0 0 0 2px rgba(52, 211, 153, 0.25); }
+paned > separator { background-color: transparent; background-image: linear-gradient(90deg, transparent 3px, rgba(255, 255, 255, 0.07) 3px, rgba(255, 255, 255, 0.07) 4px, transparent 4px); }
+tooltip, tooltip.background { background-color: #232839; color: #d2d8e8; border: 1px solid rgba(255, 255, 255, 0.12); border-radius: 8px; }
+selection, *:selected { background-color: rgba(52, 211, 153, 0.35); color: #ffffff; }
+entry selection, entry:selected, textview selection, label selection { background-color: #1f8f6d; color: #ffffff; }
+
+/* message boxes ("Do you want to move this file to the trash?"): the same title bar as every other window, and square-cornered
+ * full-width answers kept as Adwaita draws them but in the accent */
+messagedialog .titlebar, messagedialog headerbar, window.messagedialog.csd headerbar.titlebar {
+    background-image: none; background-color: #1a1d2a; border-radius: 14px 14px 0 0; color: #c4cce0; box-shadow: none; border: none;
+}
+messagedialog .dialog-action-area button { border-radius: 0; border-color: rgba(255, 255, 255, 0.06); }
+messagedialog .dialog-action-area button.suggested-action, messagedialog .dialog-action-area button.default {
+    background-image: linear-gradient(135deg, rgba(52, 211, 153, 0.55), rgba(56, 189, 248, 0.55)); background-color: transparent;
+}

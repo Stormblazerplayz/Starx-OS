@@ -9,4 +9,7 @@ PROFILE="${HOME:-/home/orbit}/.local/share/starx-lite/firefox"
 mkdir -p "$PROFILE"
 [ -f "$PROFILE/user.js" ] || cp -r /usr/share/starx-lite/firefox-profile/. "$PROFILE/"
 export MOZ_ENABLE_WAYLAND=1 MOZ_CRASHREPORTER_DISABLE=1
+# Lets the profile's inert Remote Settings server take effect (a release
+# Firefox otherwise ignores that pref and keeps calling Mozilla's servers).
+export MOZ_REMOTE_SETTINGS_DEVTOOLS=1
 exec /opt/firefox/firefox --marionette --profile "$PROFILE" "$@"

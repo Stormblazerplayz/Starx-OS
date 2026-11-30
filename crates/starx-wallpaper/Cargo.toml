@@ -1,0 +1,12 @@
+[package]
+name = "starx-wallpaper"
+description = "Starx wallpaper — the capsule composition, drawn from nothing"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+# No dependencies, on purpose. This is arithmetic over a byte buffer and
+# nothing else, which is what lets both the compositor and the shell hold it:
+# the shell is a Wayland client with no graphics libraries at all, and a
+# wallpaper crate that pulled in a renderer could not live there.
+[dependencies]
