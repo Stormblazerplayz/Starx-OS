@@ -67,6 +67,18 @@ if ! python3 scripts/check-probes.py; then
     bad "a probe does not compile"
 fi
 
+# ---------------------------------------------------------- agent machines
+# Everything about a computer per agent that does not need one booted: what the
+# image does differently, and the host tool against a real starx-agent.
+step "Agent machines"
+if out=$(sh iso/test-starx-machine.sh); then ok "boot support: $out"; else bad "iso/test-starx-machine.sh failed"; echo "$out" | sed 's/^/      /'; fi
+if out=$(python3 scripts/test-starx-agents.py 2>&1); then
+    ok "host tool: $(echo "$out" | grep '^Ran'), $(echo "$out" | tail -1)"
+else
+    bad "scripts/test-starx-agents.py failed"
+    echo "$out" | tail -25 | sed 's/^/      /'
+fi
+
 # ------------------------------------------------------------------- done
 echo
 if [ "$FAILED" = 0 ]; then

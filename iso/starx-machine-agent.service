@@ -1,0 +1,22 @@
+# starx-agent on an AI agent's own machine: the whole agent, so the host can run commands, move files and drive the
+# desktop in it, plus the web proxy. Only with `starx.machine=1` on the kernel command line, which
+# scripts/starx-agents.py puts there. Any other boot of this image skips it, so a person's Starx is never controlled.
+#
+# Requests run as `starx`, never as root (crates/starx-agent/src/users.rs).
+
+[Unit]
+Description=Starx agent (this machine belongs to an AI agent)
+ConditionKernelCommandLine=starx.machine=1
+ConditionPathExists=/dev/hvc0
+After=local-fs.target systemd-tmpfiles-setup.service
+Conflicts=serial-getty@hvc0.service
+
+[Service]
+ExecStart=/usr/bin/starx-agent --link /dev/hvc0 --proxy-port 3128 --user starx
+Restart=always
+RestartSec=2
+# The one way into the machine: the last thing to go if memory runs out.
+OOMScoreAdjust=-900
+
+[Install]
+WantedBy=multi-user.target

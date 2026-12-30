@@ -293,7 +293,11 @@ mod tests {
         let huge = Rectangle::new(Point::from((0, 0)), Size::from((9000, 9000)));
         assert!(scale_for(Size::from((10, 10)), huge) <= MAX_SCALE);
         assert!(scale_for(Size::from((0, 0)), huge) <= MAX_SCALE);
-        assert!(scale_for(Size::from((-3, 8)), huge) <= MAX_SCALE);
+        // `Size::from` refuses a negative side in a debug build, but a side can
+        // still go negative afterwards, so set it the way that would happen.
+        let mut negative = Size::from((3, 8));
+        negative.w = -3;
+        assert!(scale_for(negative, huge) <= MAX_SCALE);
     }
 
     #[test]
