@@ -1,0 +1,20 @@
+# The desktop's account, for an image that was built without root.
+#
+# iso/finish-rootfs.sh normally makes `starx` at build time, and then the condition below skips all of this (a skipped
+# unit still satisfies starx.service's Requires=). When no root was available that step did not run, and the account
+# has to be made here, before the desktop starts as it.
+
+[Unit]
+Description=Create the desktop account
+After=local-fs.target systemd-remount-fs.service
+Before=starx.service
+ConditionPathExists=!/home/starx/Desktop
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/sh -ec 'id -u starx >/dev/null 2>&1 || { useradd --create-home --shell /bin/bash --uid 1000 starx; passwd -d starx; }; \
+    for g in video input render audio dialout plugdev sudo; do if getent group $$g >/dev/null; then usermod -aG $$g starx; fi; done; \
+    for d in Desktop Documents Downloads Music Pictures Videos Templates; do mkdir -p /home/starx/$$d; done; \
+    chown -R starx:starx /home/starx; \
+    mkdir -p /etc/sudoers.d; echo "starx ALL=(ALL) NOPASSWD: ALL" > /etc/sudoers.d/starx; chmod 440 /etc/sudoers.d/starx'

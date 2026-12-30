@@ -1,0 +1,9 @@
+#!/bin/sh
+# What apt asks for its proxy (Acquire::http::Proxy-Auto-Detect). An agent's
+# machine has no network card and reaches the web through starx-agent on
+# 127.0.0.1:3128; any other Starx goes direct.
+if grep -qw 'starx.machine=1' /proc/cmdline 2>/dev/null; then
+    echo http://127.0.0.1:3128
+else
+    echo DIRECT
+fi

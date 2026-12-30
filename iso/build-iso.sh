@@ -75,10 +75,31 @@ fi
 # that is honestly absent. Enable later with: systemctl enable starx
 install -Dm644 "$ROOT/iso/starx.service" "$TREE/etc/systemd/system/starx.service"
 
+# starx.service Requires this, so without it systemd refuses to start the
+# desktop at all and the boot ends at a login prompt.
+install -Dm644 "$ROOT/iso/starx-user.service" "$TREE/etc/systemd/system/starx-user.service"
+
 # The clock in the host's time zone (starx.tz= on the kernel command line, which
 # orbitvm writes). Enabled in sysinit.target below. See iso/starx-tz.
 install -Dm755 "$ROOT/iso/starx-tz" "$TREE/usr/sbin/starx-tz"
 install -Dm644 "$ROOT/iso/starx-tz.service" "$TREE/etc/systemd/system/starx-tz.service"
+
+# An AI agent's own machine (scripts/starx-agents.py). All of it is inert unless
+# the kernel command line says starx.machine=1; see iso/starx-machine-generator.
+# starx-agent is a static build of its own: bash crates/starx-agent/tests/build.sh
+AGENT="${STARX_AGENT_BIN:-$HOME/.cache/starx/agent-target/x86_64-unknown-linux-musl/release/starx-agent}"
+if [ -x "$AGENT" ]; then
+    install -Dm755 "$AGENT" "$TREE/usr/bin/starx-agent"
+    install -Dm755 "$ROOT/scripts/starxctl.py" "$TREE/usr/bin/starxctl"
+    install -Dm755 "$ROOT/iso/starx-machine-generator" "$TREE/usr/lib/systemd/system-generators/starx-machine-generator"
+    install -Dm755 "$ROOT/iso/starx-machine-proxy" "$TREE/usr/lib/starx/machine-proxy"
+    install -Dm644 "$ROOT/iso/starx-machine-agent.service" "$TREE/etc/systemd/system/starx-machine-agent.service"
+    mkdir -p "$TREE/etc/apt/apt.conf.d"
+    echo 'Acquire::http::Proxy-Auto-Detect "/usr/lib/starx/machine-proxy";' > "$TREE/etc/apt/apt.conf.d/50starx-machine"
+    echo "  starx-agent (agent machines)"
+else
+    echo "  (skipping starx-agent — not built, so scripts/starx-agents.py cannot use this image: bash crates/starx-agent/tests/build.sh)"
+fi
 
 # Installed and left disabled. The shell starts it when the assistant panel
 # opens. A boot link loads the weights for a panel most sessions never open,
@@ -221,6 +242,8 @@ ln -sf /usr/lib/systemd/system/systemd-networkd.socket \
 # The desktop. It takes tty1 from the getty enabled above — that Conflicts is
 # in the unit — and hands it back if it fails to start.
 ln -sf ../starx.service "$SYS/multi-user.target.wants/starx.service"
+[ -f "$SYS/starx-machine-agent.service" ] && \
+    ln -sf ../starx-machine-agent.service "$SYS/multi-user.target.wants/starx-machine-agent.service"
 # Drop a boot link left by an older image. The unit stays installed.
 rm -f "$SYS/multi-user.target.wants/starx-model.service"
 
@@ -426,9 +449,17 @@ say "Compressing the root filesystem"
 # and decompresses far faster, and on a live image every read goes through this
 # — the ISO is the running disk, not just its installer.
 COMP=(-comp zstd -Xcompression-level 19)
-mksquashfs -version 2>&1 | grep -q zstd || COMP=(-comp xz)
+# Asked of -help: -version stopped listing compressors in squashfs-tools 4.5, and
+# asking it there quietly built every image with xz. Captured first, because
+# grep -q closes the pipe early and pipefail would call that a missing zstd.
+MKHELP=$(mksquashfs -help 2>&1 || true)
+case "$MKHELP" in *zstd*) ;; *) COMP=(-comp xz) ;; esac
+# 128K blocks, not 1M: reading one page unpacks its whole block, and a machine
+# short of memory re-reads its programs all the time. At 256 MB of RAM, 36% fewer
+# file pages were read back in and a terminal opened in 6.8 s instead of 16.1 s
+# (emulated, one run of each). It costs 6% on the size of the ISO.
 mksquashfs "$TREE" "$BUILD/iso/live/filesystem.squashfs" \
-    "${COMP[@]}" -b 1M -all-root -noappend -quiet
+    "${COMP[@]}" -b 128K -all-root -noappend -quiet
 echo "  squashfs $(du -h "$BUILD/iso/live/filesystem.squashfs" | cut -f1)"
 
 # ---------------------------------------------------------------- bootloader

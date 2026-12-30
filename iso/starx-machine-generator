@@ -1,0 +1,57 @@
+#!/bin/sh
+# starx-machine-generator -- what an agent's machine does differently.
+#
+# scripts/starx-agents.py boots this image once per AI agent, with
+# `starx.machine=1` on the kernel command line. Without that word this exits
+# straight away and the image is the ordinary Starx.
+#
+# systemd runs generators before it loads any unit, so what is written here is
+# in force from the first service on. Everything goes under /run and is gone at
+# power-off: nothing in the image or on the machine's disk is changed.
+#
+# The image holds the desktop to MemoryMax=400M with MemorySwapMax=0 (see
+# iso/starx.service), which suits a person's computer. Here the machine's own
+# size is the limit, and with swap forbidden anything bigger that is started
+# from the desktop is killed instead of paged out.
+#
+# STARX_GEN_CMDLINE points it at a test file (iso/test-starx-machine.sh).
+set -eu
+normal=${1:-/run/systemd/generator}
+early=${2:-$normal}
+
+case " $(cat "${STARX_GEN_CMDLINE:-/proc/cmdline}") " in
+    *" starx.machine=1 "*) ;;
+    *) exit 0 ;;
+esac
+
+# The swap disk, found by the serial number the host gave it. Discard hands
+# freed swap back, so the file on the host shrinks again.
+cat > "$normal/starx-machine-swap.service" <<'UNIT'
+[Unit]
+Description=Swap disk of an agent's machine
+DefaultDependencies=no
+After=dev-disk-by\x2did-virtio\x2dstarx\x2dswap.device
+Wants=dev-disk-by\x2did-virtio\x2dstarx\x2dswap.device
+Before=sysinit.target starx.service shutdown.target
+Conflicts=shutdown.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/sbin/swapon --discard /dev/disk/by-id/virtio-starx-swap
+UNIT
+mkdir -p "$normal/sysinit.target.wants"
+ln -sf ../starx-machine-swap.service "$normal/sysinit.target.wants/starx-machine-swap.service"
+
+# /dev/hvc0 carries starx-agent's frames. systemd puts a login prompt on it by
+# itself on a virtual machine, and the two would fight over every byte.
+ln -sf /dev/null "$early/serial-getty@hvc0.service"
+
+# `zz-` so it is read after the image's starx-memory.conf: drop-ins are merged
+# in name order whichever directory they are in.
+for u in user-1000.slice starx.service; do
+    case "$u" in *.slice) s=Slice ;; *) s=Service ;; esac
+    mkdir -p "$normal/$u.d"
+    printf '[%s]\nMemoryHigh=infinity\nMemoryMax=infinity\nMemorySwapMax=infinity\n' "$s" \
+        > "$normal/$u.d/zz-starx-machine.conf"
+done

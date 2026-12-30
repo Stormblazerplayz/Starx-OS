@@ -849,6 +849,61 @@ bookkeeping.
 
 ---
 
+## A computer for each agent
+
+Every AI agent can have its own whole Starx: its own kernel, disk, swap, desktop, home folder and logins. Each one
+is a QEMU virtual machine, and they all share one read-only copy of the Starx image.
+
+It runs on Linux, or in WSL2 with nested virtualization on. It needs `qemu-system-x86_64`, `mkfs.ext4`, `mkswap`,
+and an image that has the guest agent in it:
+
+```sh
+bash crates/starx-agent/tests/build.sh       # the guest agent
+bash iso/build-rootfs.sh && bash iso/build-iso.sh
+
+python3 scripts/starx-agents.py create nova  # make a computer called nova
+python3 scripts/starx-agents.py start nova   # boot it, and wait for its desktop
+python3 scripts/starx-agents.py run nova uname -a
+python3 scripts/starx-agents.py ctl nova spawn          # open a terminal
+python3 scripts/starx-agents.py ctl nova type hello
+python3 scripts/starx-agents.py screenshot nova nova.png
+python3 scripts/starx-agents.py list         # who is on, and the memory each one really uses
+python3 scripts/starx-agents.py stop nova
+```
+
+`python3 scripts/starx-agents.py --help` lists the rest. Files in a machine survive a restart. `delete NAME --yes`
+removes the machine and everything in it.
+
+**Running on swap.** Nothing can run on swap alone: the processor only runs what is in RAM, so a page has to come
+back into RAM before it is used. What can change is how little RAM a machine gets. The default gives it 256 MB of RAM
+and 4 GB of swap, and `--memory` changes that:
+
+| `--memory` | RAM | swap | RAM the machine held | fill 200 MB | read it back |
+|---|---|---|---|---|---|
+| `swap` (default) | 256 MB | 4 GB | 256 MB, with 284 MB in swap | 26 s | 54 s |
+| `balanced` | 512 MB | 4 GB | 512 MB, with 107 to 194 MB in swap | 16 s | 18 s, then 1.3 s |
+| `full` | 2 GB | 1 GB | 838 MB, nothing in swap | 9 s | 1.3 s |
+
+One run each, one processor, on a computer with no hardware virtualization, so compare the rows and do not take the
+times as what a PC would show. QEMU itself added about 210 MB per machine there. At 256 MB the desktop works, but it
+once froze for 28 seconds while 200 MB was being read back. Use `balanced` for a browser or for Claude Code. Below
+256 MB is refused: at 192 MB the taskbar was never drawn.
+
+```sh
+python3 scripts/starx-agents.py set nova --memory balanced   # counts from its next start
+python3 scripts/starx-agents.py set nova --ram 384 --swap 8192
+```
+
+**What a machine can reach.** It has no network card. Its web traffic comes out through the program that runs it,
+which connects only to public internet addresses. This computer, the home network and the other machines are refused
+unless `--allow HOST:PORT` names one address. `--web off` turns the internet off.
+
+**Not done yet.** No machine has been started with hardware virtualization, in WSL2 or with `--window`. Claude Code
+has not been installed or signed in inside one: `run nova starx-claude` is the place to start, and signing in is for
+a person to do.
+
+---
+
 ## What each folder is
 
 | Path | What it is |

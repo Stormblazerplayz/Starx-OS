@@ -9,6 +9,8 @@ Description=Starx web proxy (over the Orbit link; no control operations)
 After=local-fs.target
 # Only where the Orbit link exists. On a machine without /dev/hvc0 (real hardware) the unit is skipped, not retried in a loop.
 ConditionPathExists=/dev/hvc0
+# An AI agent's machine runs the whole agent on the same link instead (starx-machine-agent.service).
+ConditionKernelCommandLine=!starx.machine=1
 
 [Service]
 ExecStart=/usr/bin/starx-agent --proxy-only --link /dev/hvc0 --proxy-port 3128 --user starx
